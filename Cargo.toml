@@ -3,11 +3,31 @@ name = "test-wallpaper"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
-description = "A minimal Rust project scaffold"
+description = "Windows 动态视频桌面壁纸（mpv + egui）"
 license = "MIT"
 readme = "README.md"
 
 [dependencies]
+# UI 框架：egui 的官方原生封装（窗口 + 事件循环 + 渲染）。
+# egui 本身通过 eframe::egui 重导出使用，不单独声明，避免版本错配。
+eframe = "0.37"
+
+# Win32 API：窗口创建、桌面挂载、DPI、Job Object。按需裁剪 feature，减少编译时间。
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_HiDpi",
+] }
+
+# 配置文件序列化
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# 应用层错误聚合，让 ? 能跨错误类型传播
+anyhow = "1"
+
+# 日志：eframe 本身已依赖 log，这里只负责初始化输出端
+log = "0.4"
+env_logger = "0.11"
 
 [profile.release]
 lto = true

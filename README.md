@@ -1,39 +1,72 @@
-# test-wallpaper
+# Rust 动态视频壁纸
 
-一个最小的 Rust 项目骨架（binary + lib 双 target，含单元测试与集成测试）。
+Windows 桌面动态视频壁纸。参考 Wallpaper Engine 的核心能力，但只做一件事：
+**把本地视频文件放到桌面图标后面循环播放**。
 
-## 环境要求
+目标是轻量、稳定、低占用——不是壁纸商城。
 
-- Rust stable ≥ 1.75（通过 [rustup](https://rustup.rs) 安装）
-- 项目已附带 `rust-toolchain.toml`，rustup 会自动切换到 stable 并装好 rustfmt / clippy
+- 技术栈：Rust + egui/eframe + mpv（子进程）+ 原生 Win32
+- 目标平台：Windows 10 1809+ / Windows 11（含 24H2 新桌面架构）
+- 不使用 WebView / Electron / Tauri
 
-Windows 上如果没有 Visual Studio 生成工具，可用 GNU 工具链：
+## 当前进度
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| 0 | 工具链、模块骨架、配置层、空界面 | ✅ 已完成并验证 |
+| 1 | 桌面窗口探测与挂载 | ⏳ 待开始（最高风险） |
+| 2 | mpv 播放集成 | 待开始 |
+| 3 | egui 管理界面 + 持久化 | 待开始 |
+| 4 | 健壮性与资源优化 | 待开始 |
+
+技术方案细节见 [`docs/技术方案.md`](docs/技术方案.md)。
+
+## 开发命令
 
 ```bash
-rustup default stable-x86_64-pc-windows-gnu
+cargo run                      # 启动管理界面
+cargo test                     # 单元测试
+cargo clippy --all-targets -- -D warnings
+cargo build --release          # 发布构建，产物 target/release/
 ```
 
-## 常用命令
+日志级别可用环境变量覆盖：
 
 ```bash
-cargo run                 # 运行，输出 Hello, World!
-cargo run -- Rust         # 带参数运行，输出 Hello, Rust!
-cargo test                # 跑单元测试 + 集成测试
-cargo fmt                 # 格式化
-cargo clippy -- -D warnings   # 静态检查
-cargo build --release     # 发布构建，产物在 target/release/
+RUST_LOG=test_wallpaper=debug cargo run
 ```
 
 ## 目录结构
 
 ```
-.
-├── Cargo.toml
-├── rust-toolchain.toml
-├── src/
-│   ├── main.rs        # 可执行入口
-│   ├── lib.rs         # 库入口：参数解析 + 测试
-│   └── greeting.rs    # 业务模块：问候语生成
-└── tests/
-    └── cli.rs         # 集成测试，直接跑二进制
+src/
+├── main.rs                  # 入口：日志 → DPI 感知 → 启动界面
+├── lib.rs                  # 模块声明与分层约定
+├── logging.rs              # 日志初始化
+├── wallpaper/              # 业务层（不碰 Win32）
+│   ├── mod.rs
+│   ├── model.rs            # 播放状态、视频源（已实现 + 单测）
+│   ├── manager.rs          # 壁纸管理器（阶段 2）
+│   └── player.rs           # Player trait + mpv 实现（阶段 2）
+├── platform/windows/       # 平台层（所有 unsafe 集中于此）
+│   ├── mod.rs
+│   ├── dpi.rs              # 进程 DPI 感知（已实现）
+│   ├── desktop.rs          # 桌面窗口挂载（阶段 1）
+│   └── job.rs              # Job Object 子进程绑定（阶段 2）
+├── ui/
+│   ├── mod.rs
+│   └── app.rs              # egui 界面（已实现）
+└── storage/
+    ├── mod.rs
+    └── config.rs           # JSON 配置读写，原子写（已实现 + 单测）
 ```
+
+分层约定：依赖方向只能是 `ui -> wallpaper -> platform`，反向依赖不允许。
+所有 `unsafe` 与 Win32 调用限制在 `platform/windows/` 内。
+
+## 已知注意事项
+
+- **DPI 感知必须最先设置**：`main` 里在创建任何窗口前调用，晚于窗口创建会被系统拒绝。
+- **eframe 0.37 的 `App` trait**：必需方法是 `ui(&mut self, ui, frame)`（旧版是 `update`）。
+- Vulkan 层启动时可能打印 `VK_LAYER_HEYBOX_overlay` 警告，来自系统里第三方注入的 Vulkan 层，
+  与本项目无关，不影响渲染。
