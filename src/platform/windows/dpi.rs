@@ -6,7 +6,7 @@
 //! 会出现尺寸不符、位置偏移。
 
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
 /// 把进程声明为 Per-Monitor V2 感知。
@@ -21,7 +21,8 @@ use windows::Win32::UI::HiDpi::{
 /// - 系统版本过低（Win10 1703 以下）：不支持 V2，会回退到系统默认行为。
 pub fn enable_per_monitor_dpi_awareness() {
     // SAFETY: 该 API 只在进程启动早期调用一次，没有并发访问，参数是 Win32 预定义常量。
-    let result = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let result =
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
     match result {
         Ok(()) => log::info!("DPI 感知已设置为 Per-Monitor V2"),

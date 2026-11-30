@@ -12,10 +12,21 @@ readme = "README.md"
 # egui 本身通过 eframe::egui 重导出使用，不单独声明，避免版本错配。
 eframe = "0.37"
 
-# Win32 API：窗口创建、桌面挂载、DPI、Job Object。按需裁剪 feature，减少编译时间。
+# Win32 API：窗口创建、桌面挂载、DPI、静态壁纸、文件对话框。按需裁剪 feature。
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_UI_HiDpi",
+    # SystemParametersInfoW：设置/回读系统桌面壁纸
+    "Win32_UI_WindowsAndMessaging",
+    # GetActiveWindow：给对话框指定正确的 owner 窗口
+    "Win32_UI_Input_KeyboardAndMouse",
+    # IFileOpenDialog：系统原生的文件选择对话框
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    # CoInitializeEx / CoCreateInstance / CoTaskMemFree：把上面那个 COM 对话框跑起来
+    "Win32_System_Com",
+    # 写 HKCU\Control Panel\Desktop 的壁纸契合度（填充/适应/拉伸/居中/平铺）
+    "Win32_System_Registry",
 ] }
 
 # 配置文件序列化

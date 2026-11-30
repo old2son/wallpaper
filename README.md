@@ -14,7 +14,8 @@ Windows 桌面动态视频壁纸。参考 Wallpaper Engine 的核心能力，但
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | 0 | 工具链、模块骨架、配置层、空界面 | ✅ 已完成并验证 |
-| 1 | 桌面窗口探测与挂载 | ⏳ 待开始（最高风险） |
+| 1a | **静态图片壁纸**（选图 / 应用 / 契合度 / 重启恢复） | ✅ 已完成并真机验证 |
+| 1b | 桌面窗口探测与挂载（动态壁纸最高风险点） | ⏳ 待开始 |
 | 2 | mpv 播放集成 | 待开始 |
 | 3 | egui 管理界面 + 持久化 | 待开始 |
 | 4 | 健壮性与资源优化 | 待开始 |
@@ -25,10 +26,20 @@ Windows 桌面动态视频壁纸。参考 Wallpaper Engine 的核心能力，但
 
 ```bash
 cargo run                      # 启动管理界面
-cargo test                     # 单元测试
+cargo test                     # 单元测试（27 个）
 cargo clippy --all-targets -- -D warnings
 cargo build --release          # 发布构建，产物 target/release/
 ```
+
+静态壁纸的实机验证工具（不开界面，可脚本化）：
+
+```bash
+cargo run --example wallpaper_tool                          # 打印当前系统壁纸
+cargo run --example wallpaper_tool -- apply <图片> center    # 设置并回读校验，同时写配置
+cargo run --example wallpaper_tool -- dialog                 # 单独验证系统文件对话框
+```
+
+退出码 0 表示"已设置且回读一致"，非 0 表示没真正生效——避免只看返回值就下结论。
 
 日志级别可用环境变量覆盖：
 
@@ -45,13 +56,15 @@ src/
 ├── logging.rs              # 日志初始化
 ├── wallpaper/              # 业务层（不碰 Win32）
 │   ├── mod.rs
-│   ├── model.rs            # 播放状态、视频源（已实现 + 单测）
-│   ├── manager.rs          # 壁纸管理器（阶段 2）
+│   ├── model.rs            # 壁纸状态、契合度、视频源（已实现 + 单测）
+│   ├── manager.rs          # 壁纸管理器：选图/应用/恢复/落盘（已实现 + 单测）
 │   └── player.rs           # Player trait + mpv 实现（阶段 2）
 ├── platform/windows/       # 平台层（所有 unsafe 集中于此）
 │   ├── mod.rs
 │   ├── dpi.rs              # 进程 DPI 感知（已实现）
-│   ├── desktop.rs          # 桌面窗口挂载（阶段 1）
+│   ├── desktop_wallpaper.rs# 静态壁纸设置 + 回读校验（已实现 + 单测）
+│   ├── dialog.rs           # 系统文件对话框 IFileOpenDialog（已实现）
+│   ├── desktop.rs          # 桌面窗口挂载（阶段 1b）
 │   └── job.rs              # Job Object 子进程绑定（阶段 2）
 ├── ui/
 │   ├── mod.rs
@@ -59,6 +72,8 @@ src/
 └── storage/
     ├── mod.rs
     └── config.rs           # JSON 配置读写，原子写（已实现 + 单测）
+examples/
+└── wallpaper_tool.rs       # 静态壁纸的实机验证工具（不参与打包）
 ```
 
 分层约定：依赖方向只能是 `ui -> wallpaper -> platform`，反向依赖不允许。
@@ -70,3 +85,8 @@ src/
 - **eframe 0.37 的 `App` trait**：必需方法是 `ui(&mut self, ui, frame)`（旧版是 `update`）。
 - Vulkan 层启动时可能打印 `VK_LAYER_HEYBOX_overlay` 警告，来自系统里第三方注入的 Vulkan 层，
   与本项目无关，不影响渲染。
+- **`SPI_SETDESKWALLPAPER` 的三个坑**（详见 `desktop_wallpaper.rs` 模块注释）：
+  `\\?\` 前缀路径不被接受；路径超过 `MAX_PATH`(260) 会被静默忽略；
+  它只换图不管铺法，契合度要写注册表 `HKCU\Control Panel\Desktop`。
+- **"调用成功"不等于"壁纸生效"**：接口返回 TRUE 只是请求被接受，
+  所以每次设置后都用 `SPI_GETDESKWALLPAPER` 回读比对，不一致会在界面上报出来。
