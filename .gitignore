@@ -1,0 +1,23 @@
+# Rust 构建产物
+/target
+
+# 可执行文件（Windows / Unix）
+*.exe
+*.pdb
+*.dSYM
+
+# 环境变量与本地配置
+.env
+.env.local
+
+# 编辑器 / 系统
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.DS_Store
+Thumbs.db
+
+# 调试与临时文件
+*.log
+/backup
