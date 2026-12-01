@@ -29,6 +29,10 @@ windows = { version = "0.62", features = [
     "Win32_System_Registry",
     # SetConsoleOutputCP：probe 子命令在控制台里输出中文不乱码
     "Win32_System_Console",
+    # 宿主窗口的棋盘格绘制（FillRect/GetPixel）与显示器信息（GetMonitorInfoW）
+    "Win32_Graphics_Gdi",
+    # GetModuleHandleW：注册窗口类时需要一个 HINSTANCE
+    "Win32_System_LibraryLoader",
 ] }
 
 # 配置文件序列化

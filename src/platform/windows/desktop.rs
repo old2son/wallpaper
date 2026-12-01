@@ -556,7 +556,9 @@ fn format_rect(rect: Option<(i32, i32, i32, i32)>) -> String {
 ///
 /// 只看与桌面挂载相关的位：能不能当子窗口、是不是分层窗口、有没有重定向表面。
 /// 其它位（边框、滚动条之类）对判断层级没有帮助，不打印。
-fn format_flags(style: u32, ex_style: u32) -> String {
+///
+/// 同时供 `host` 子命令打印宿主窗口的样式，避免两边各维护一份标志表。
+pub fn format_flags(style: u32, ex_style: u32) -> String {
     const STYLE_FLAGS: [(u32, &str); 6] = [
         (0x4000_0000, "WS_CHILD"),
         (0x8000_0000, "WS_POPUP"),

@@ -6,10 +6,14 @@
 //! - [`dialog`]：系统原生文件选择对话框（`IFileOpenDialog`）。
 //! - [`desktop`]：探测 Progman / WorkerW / SHELLDLL_DefView 的真实层级（只读），
 //!   以及后续的桌面挂载逻辑。
-//! - `window`（阶段 1）：壁纸宿主窗口的创建、样式、尺寸与消息循环。
-//! - `job`（阶段 2）：Job Object，把 mpv 子进程的生命周期绑到主进程上。
+//! - [`window`]：壁纸宿主窗口的创建、棋盘格绘制与消息循环。
+//! - `job`（步骤 4）：Job Object，把 mpv 子进程的生命周期绑到主进程上。
+//!
+//! 分层约定：**所有 `unsafe` 和 Win32 调用都收在本目录内**。
+//! 上层（`wallpaper`、`ui`）只看到安全接口，不直接接触 Win32 类型。
 
 pub mod desktop;
 pub mod desktop_wallpaper;
 pub mod dialog;
 pub mod dpi;
+pub mod window;
