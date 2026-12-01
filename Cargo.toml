@@ -27,6 +27,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     # 写 HKCU\Control Panel\Desktop 的壁纸契合度（填充/适应/拉伸/居中/平铺）
     "Win32_System_Registry",
+    # SetConsoleOutputCP：probe 子命令在控制台里输出中文不乱码
+    "Win32_System_Console",
 ] }
 
 # 配置文件序列化
