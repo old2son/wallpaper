@@ -32,6 +32,7 @@
 //!
 //! 两个变量分开验，出问题时才能立刻判断是「窗口有问题」还是「挂载有问题」。
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -49,12 +50,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
-    GWL_STYLE, HCURSOR, HICON, MSG, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER,
-    WNDCLASSW, WNDCLASS_STYLES,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON, MSG,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WNDCLASS_STYLES,
 };
 
 /// 窗口类名。注册一次，之后同一进程内所有宿主窗口共用。
@@ -62,6 +63,30 @@ const CLASS_NAME: &str = "TestWallpaperHost";
 
 /// 自动关闭定时器的 ID。`WM_TIMER` 只靠这个 ID 区分，别和别的定时器撞号即可。
 const TIMER_ID_AUTO_CLOSE: usize = 1;
+
+/// "有新命令待处理"的自定义消息。
+///
+/// `WM_APP`（0x8000）之后的编号是留给应用自用的，系统不会占用。
+/// 加 1 是为了给同一个窗口将来留出更多自定义消息（`WM_APP+2`...）。
+///
+/// 为什么用消息而不是直接跨线程调播放器：播放器握着命名管道和子进程句柄，
+/// 它的所有操作都必须在宿主线程（也就是窗口所属线程）执行。消息是唯一
+/// 既跨线程又跨回本线程的机制——`PostMessage` 只往队列里塞一条记录就返回，
+/// 不会在发送方线程碰任何播放器状态。
+const WM_APP_COMMAND: u32 = 0x8000 + 1;
+
+/// 命令处理器的类型。用无类型闭包，平台层不需要认识业务层的命令枚举。
+type CommandHandler = Box<dyn FnMut()>;
+
+thread_local! {
+    /// 当前线程安装的命令处理器。
+    ///
+    /// 用线程局部而不是塞进窗口的 `GWLP_USERDATA`：处理器是 Rust 闭包
+    /// （里面可能握着 `Box<dyn ...>`、通道和播放器），要放进 `isize` 槽位
+    /// 得 `Box::into_raw` 再手工回收，漏一次就是悬垂指针。线程局部的语义
+    /// 恰好就等于"这个处理器只属于宿主线程"，也不需要任何 unsafe 转换。
+    static COMMAND_HANDLER: RefCell<Option<CommandHandler>> = const { RefCell::new(None) };
+}
 
 /// 棋盘格在 96 DPI 下的边长，高 DPI 时按比例放大。
 const CELL_SIZE_96DPI: i32 = 64;
@@ -112,6 +137,20 @@ impl WindowMode {
     }
 }
 
+/// 视频壁纸的启动参数。
+///
+/// 单独成结构而不是把三个字段平铺进 [`WindowConfig`]：这样"没有视频"
+/// 就是 `None`，不会出现"没开视频却带着音量和静音两个字段"的怪状态。
+#[derive(Debug, Clone)]
+pub struct VideoConfig {
+    /// 视频 / 动图路径。
+    pub path: std::path::PathBuf,
+    /// 初始音量，0–100。
+    pub volume: u8,
+    /// 初始是否静音。
+    pub muted: bool,
+}
+
 /// 创建窗口的参数。
 #[derive(Debug, Clone)]
 pub struct WindowConfig {
@@ -121,6 +160,22 @@ pub struct WindowConfig {
     /// 默认给 12 秒：这一步的窗口会盖住整个桌面，如果退出路径有 bug，
     /// 用户至少不会面对一个关不掉的全屏窗口。
     pub auto_close: Option<Duration>,
+    /// 创建后是否立刻挂进桌面层（[`super::mount`]），以及挂载参数。
+    ///
+    /// 默认 `None`：窗口验证（步骤 1）和挂载验证（步骤 2）必须是两个独立
+    /// 可复现的步骤，出问题时才能区分是窗口的问题还是挂载的问题。
+    pub mount: Option<crate::platform::windows::mount::MountOptions>,
+    /// 要在窗口里播放的视频。`None` 表示这个窗口只画棋盘格（验证用）。
+    ///
+    /// 这里只存参数、不存播放器：播放器必须在**窗口所属线程**里创建
+    /// （它要拿到最终形态的 HWND），然后活到消息循环结束。
+    pub video: Option<VideoConfig>,
+    /// 未挂载时，鼠标点击是否关闭窗口。
+    ///
+    /// 验证通道（`host` 子命令）需要一个"点一下就退出"的全屏窗口，否则
+    /// 用户面对一个盖住桌面的窗口会无处下手。但自动化自检和正式壁纸不能
+    /// 这样——鼠标恰好划过就把壁纸关掉是不可接受的。
+    pub close_on_click: bool,
 }
 
 impl Default for WindowConfig {
@@ -128,6 +183,9 @@ impl Default for WindowConfig {
         Self {
             mode: WindowMode::Fullscreen,
             auto_close: Some(Duration::from_secs(12)),
+            mount: None,
+            video: None,
+            close_on_click: true,
         }
     }
 }
@@ -176,7 +234,12 @@ impl HostWindow {
         //
         // 这里**故意不加** WS_EX_NOACTIVATE：未挂载的窗口需要能被点击关闭，
         // 而 NOACTIVATE 会让它完全收不到鼠标激活。等步骤 2 挂载成子窗口后再加。
-        let ex_style = WINDOW_EX_STYLE(WS_EX_TOOLWINDOW_BITS);
+        // 分层标志必须在**创建时**就给：`WS_EX_LAYERED` 用 SetWindowLong 事后补，
+        // 在 24H2 的桌面层里实测拿不到合成表面（画面画出来了但屏幕上看不见）。
+        let wants_layered = config.mount.is_some_and(|options| options.layered);
+        let ex_style = WINDOW_EX_STYLE(
+            WS_EX_TOOLWINDOW_BITS | if wants_layered { WS_EX_LAYERED_BITS } else { 0 },
+        );
 
         let instance = unsafe { GetModuleHandleW(None) }?;
 
@@ -198,6 +261,22 @@ impl HostWindow {
                 None,
             )
         }?;
+
+        // 把"点击是否关闭"存进窗口的用户数据槽。
+        //
+        // `wnd_proc` 是个静态回调，拿不到 `WindowConfig`，只能从窗口自己身上读。
+        // 用 `GWLP_USERDATA` 而不是再开一个全局表：这个槽位本来就是给应用
+        // 挂自定义数据的，而且会随窗口一起销毁，不会在窗口多了以后泄漏条目。
+        //
+        // 存 1/0 而不是指针，读取方不需要任何 unsafe 解引用。
+        // SAFETY: 句柄刚创建成功，槽位原先为空（我们自己的窗口类，没人用过）。
+        unsafe {
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                if config.close_on_click { 1 } else { 0 },
+            );
+        }
 
         if let Some(limit) = config.auto_close {
             let millis = limit.as_millis().clamp(1, u32::MAX as u128) as u32;
@@ -242,6 +321,41 @@ impl HostWindow {
     /// 窗口句柄的数值形式，可跨线程传递。
     pub fn hwnd_raw(&self) -> isize {
         self.info.hwnd
+    }
+
+    /// 把窗口挂进桌面层（步骤 2）。
+    ///
+    /// **只能在窗口所属线程调用**，所以这里做成 `&mut self` 的方法而不是
+    /// 自由函数——`HostWindow` 本身就不能跨线程用，这样调用方错不了。
+    pub fn mount_to_desktop(
+        &mut self,
+        options: super::mount::MountOptions,
+    ) -> Result<super::mount::MountReport> {
+        let report = super::mount::mount_with(self.hwnd, options)?;
+        // 挂载后尺寸/坐标的含义变了（现在是相对父客户区），重新采集一次，
+        // 让上层拿到的是挂载之后的事实。
+        self.info = collect_info(self.hwnd, self.info.mode);
+        Ok(report)
+    }
+
+    /// 主动销毁窗口（含解挂）。
+    ///
+    /// 用于「窗口已经建好甚至已经挂载，但后续步骤失败」的清理路径。
+    /// **必须显式调用**：`drop` 一个 `HostWindow` 不会销毁 Win32 窗口，
+    /// 会在桌面上留下一个挂着不放的全屏窗口。
+    pub fn destroy(&mut self) {
+        if self.hwnd.is_invalid() {
+            return;
+        }
+        // 先解挂再销毁：顺序反了会留下棋盘格残影（WorkerW 不会自己重画）。
+        // unmount 内部对"没挂载过"是幂等的，所以这里不用判断。
+        if let Err(err) = super::mount::unmount(self.hwnd) {
+            log::error!("清理路径解除挂载失败：{err:#}");
+        }
+        // SAFETY: 句柄来自本进程创建的窗口，且调用期间仍有效。
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
     }
 
     /// 跑消息循环，直到收到 `WM_QUIT`。
@@ -300,6 +414,86 @@ pub fn request_close(hwnd: isize) {
     // SAFETY: PostMessageW 只投递消息，不进入目标线程，跨线程调用是安全的。
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 窗口是否还存在。
+///
+/// 上层用它在界面上判断"壁纸还活着吗"。需要它是因为窗口可能**不是我们关的**：
+/// Explorer 重启会连带销毁挂在它子树里的窗口（父窗口销毁时子窗口一起走），
+/// 这时宿主线程会因为 `WM_DESTROY` 自行退出，而主线程必须能发现这件事。
+pub fn is_alive(hwnd: isize) -> bool {
+    let hwnd = HWND(hwnd as *mut c_void);
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: 只读查询，句柄无效时返回 FALSE 而不是崩溃。
+    unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+/// 按窗口标题查找顶层窗口（跨进程，返回第一个匹配）。
+///
+/// 只用于**验证与诊断**：外部命令没法去点标题栏的 ×，只能给界面窗口投一条
+/// `WM_CLOSE` 来模拟用户关窗（见 `test-wallpaper ui-close`）。它找的是
+/// eframe 建的窗口，和我们自己创建的宿主窗口无关。
+pub fn find_top_level_by_title(title: &str) -> Option<isize> {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: 宽字符串活到调用结束；FindWindowW 只读，不投递消息。
+    let hwnd = unsafe { FindWindowW(None, PCWSTR(wide.as_ptr())) }.ok()?;
+    (!hwnd.is_invalid()).then_some(hwnd.0 as isize)
+}
+
+/// 安装命令处理器，返回一个守卫，丢弃时自动卸载。
+///
+/// **必须在宿主线程调用**（handler 存在线程局部里），这正是宿主的用法：
+/// 窗口建好之后、消息循环之前装上去。
+///
+/// 用守卫而不是让调用方记得手动清理：任何提前 return 的路径（包括挂载失败、
+/// 播放器启动失败）都能自动把播放器释放掉，不会留下一个仍在解码的 mpv。
+pub fn set_command_handler<F>(handler: F) -> CommandHandlerGuard
+where
+    F: FnMut() + 'static,
+{
+    COMMAND_HANDLER.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(handler));
+    });
+    CommandHandlerGuard { _private: () }
+}
+
+/// 卸载命令处理器（如果装了的话）。
+///
+/// 会把处理器**取出来再丢弃**，让它在此时此地析构——处理器里通常握着播放器，
+/// 这一步实际就是"停止播放并让 mpv 退出"。
+fn clear_command_handler() {
+    COMMAND_HANDLER.with(|slot| {
+        let taken = slot.borrow_mut().take();
+        drop(taken);
+    });
+}
+
+/// [`set_command_handler`] 的守卫。
+pub struct CommandHandlerGuard {
+    _private: (),
+}
+
+impl Drop for CommandHandlerGuard {
+    fn drop(&mut self) {
+        clear_command_handler();
+    }
+}
+
+/// 从任意线程提醒宿主线程"有命令要处理"。
+///
+/// 只投递一条消息，不搬运命令本身——命令放在调用方自己的队列里，
+/// 处理器被唤醒后自己去取。这样平台层不需要认识任何业务类型。
+pub fn notify_command(hwnd: isize) {
+    let hwnd = HWND(hwnd as *mut c_void);
+    if hwnd.is_invalid() {
+        return;
+    }
+    // SAFETY: 与 request_close 同理，PostMessageW 不进入目标线程。
+    if let Err(err) = unsafe { PostMessageW(Some(hwnd), WM_APP_COMMAND, WPARAM(0), LPARAM(0)) } {
+        log::warn!("投递命令通知失败：{err}");
     }
 }
 
@@ -389,6 +583,19 @@ fn cell_size(dpi: u32) -> i32 {
     scaled.max(8)
 }
 
+/// 对外的格子边长换算。
+///
+/// 挂载自检要在**屏幕坐标**上推算"这一点该是哪种格子色"，必须用和绘制
+/// 完全一致的边长，所以把这个换算公开出去，而不是让挂载层再抄一份公式。
+pub fn cell_size_for_dpi(dpi: u32) -> i32 {
+    cell_size(dpi)
+}
+
+/// 棋盘格的两块底色（RGB）。挂载自检按它判断屏幕像素对不对。
+pub fn cell_colors() -> [(u8, u8, u8); 2] {
+    [split_color(COLOR_CELL_A), split_color(COLOR_CELL_B)]
+}
+
 /// 在给定显示器范围内居中放一个 960x540 的窗口。
 ///
 /// 抽成纯函数是为了能单测：真实显示器尺寸在测试环境里没法假定。
@@ -409,7 +616,11 @@ fn windowed_rect_in(monitor: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
 ///
 /// 用 `MonitorFromPoint((0,0), MONITOR_DEFAULTTOPRIMARY)` 而不是查询虚拟桌面：
 /// 本阶段只覆盖主屏（已确认的决策），多显示器留到后续阶段。
-fn primary_monitor_rect() -> Result<(i32, i32, i32, i32)> {
+/// 主显示器的矩形（`x, y, 宽, 高`）。
+///
+/// `pub(crate)`：过渡层要把遮罩铺满主屏，重算一遍显示器信息容易和这里
+/// 的口径不一致。
+pub(crate) fn primary_monitor_rect() -> Result<(i32, i32, i32, i32)> {
     // SAFETY: 只是查询，参数都是 Win32 预定义常量。
     let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
     if monitor.is_invalid() {
@@ -459,6 +670,8 @@ const WS_CLIPCHILDREN_BITS: u32 = 0x0200_0000;
 const WS_CLIPSIBLINGS_BITS: u32 = 0x0400_0000;
 /// WS_EX_TOOLWINDOW
 const WS_EX_TOOLWINDOW_BITS: u32 = 0x0000_0080;
+/// WS_EX_LAYERED
+const WS_EX_LAYERED_BITS: u32 = 0x0008_0000;
 
 /// 注册窗口类。`RegisterClassW` 同名重复注册会失败，所以用 `OnceLock` 保证只跑一次。
 fn ensure_class_registered() -> Result<()> {
@@ -509,6 +722,27 @@ unsafe fn register_class() -> Result<(), String> {
     Ok(())
 }
 
+/// 窗口当前是否处于桌面挂载状态。
+///
+/// 判据只看 `WS_CHILD`：挂载会把顶层弹窗改成子窗口，这是唯一可靠的标志，
+/// 不需要额外维护一个"已挂载"的标志位（那种状态最容易和真实样式不同步）。
+fn is_mounted(hwnd: HWND) -> bool {
+    const WS_CHILD_BITS: u32 = 0x4000_0000;
+    // SAFETY: 只读查询。
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    style & WS_CHILD_BITS != 0
+}
+
+/// 这个窗口是否允许"点一下就关闭"。
+///
+/// 值由 [`HostWindow::create`] 在创建时写进 `GWLP_USERDATA`，来源是
+/// [`WindowConfig::close_on_click`]。读不到（0）时按"不允许"处理：
+/// 宁可让验证窗口多活几秒，也不要把正式壁纸误关掉。
+fn close_on_click(hwnd: HWND) -> bool {
+    // SAFETY: 只读查询本窗口的用户数据槽。
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 }
+}
+
 /// 窗口过程。
 ///
 /// Win32 回调，签名固定。返回 `LRESULT` 表示消息已处理；返回
@@ -529,8 +763,19 @@ unsafe extern "system" fn wnd_proc(
         // 我们没有任何东西需要系统擦，所有像素都在 WM_PAINT 里画。
         WM_ERASEBKGND => LRESULT(1),
         // 未挂载时窗口可能盖住桌面，给三条退路：点击、右键、ESC。
-        // 挂载成子窗口后这几条分支自然不会再触发（子窗口收不到激活点击）。
+        // 挂载成子窗口后这几条分支自然不会再触发（点击落在上层的图标窗口里），
+        // 这里再加一道样式判断做保险：真的挂载了就别因为一次点击把壁纸关掉。
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            if is_mounted(hwnd) {
+                log::debug!("已挂载状态下收到鼠标点击，忽略（不关闭壁纸）");
+                return LRESULT(0);
+            }
+            // 未挂载：只有窗口显式允许时才关。正式壁纸和自动自检都不允许，
+            // 否则鼠标划过去就把壁纸关掉了。
+            if !close_on_click(hwnd) {
+                log::debug!("该窗口不允许点击关闭，忽略这次点击");
+                return LRESULT(0);
+            }
             log::info!("窗口被鼠标点击，关闭（未挂载时的退路之一）");
             // SAFETY: 只是投递一条消息给自己的队列。
             unsafe {
@@ -560,10 +805,34 @@ unsafe extern "system" fn wnd_proc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_APP_COMMAND => {
+            // 把处理器"取出来 → 调用 → 放回去"。
+            //
+            // 不能直接 `borrow_mut()` 之后在借用期内调用：处理器内部如果
+            // 触发了另一个会走到这里的操作（SendMessage 是同步的），
+            // RefCell 会直接 panic。取出来等于短暂解除借用，重入也安全。
+            let mut handler = COMMAND_HANDLER.with(|slot| slot.borrow_mut().take());
+            if let Some(callback) = handler.as_mut() {
+                callback();
+            }
+            COMMAND_HANDLER.with(|slot| *slot.borrow_mut() = handler);
+            LRESULT(0)
+        }
         WM_CLOSE => {
             // 所有关闭路径最终都汇聚到这里：定时器、点击、ESC、外部请求。
             // 打日志是为了在"窗口自己消失"时能立刻判断是哪条路径触发的。
             log::info!("收到 WM_CLOSE，销毁窗口");
+            // 先停播放器，再解挂、再销毁窗口。
+            //
+            // 顺序有实际后果：窗口还在时让 mpv 走正常退出流程（发 quit 等它回），
+            // 比窗口先没了、mpv 对着失效 HWND 收尾安全得多——部分驱动在那种
+            // 情况下会直接崩，表现为退出时弹一个崩溃对话框。
+            clear_command_handler();
+            // 挂载状态下要先解挂：恢复成普通窗口、并让桌面重绘被腾出的区域。
+            // 直接在桌面层里销毁会留下棋盘格残影（WorkerW 不会自己重画）。
+            if let Err(err) = super::mount::unmount(hwnd) {
+                log::error!("解除桌面挂载失败：{err:#}");
+            }
             // SAFETY: DestroyWindow 会同步发 WM_DESTROY，之后句柄失效。
             unsafe {
                 let _ = DestroyWindow(hwnd);

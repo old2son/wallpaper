@@ -33,6 +33,21 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     # GetModuleHandleW：注册窗口类时需要一个 HINSTANCE
     "Win32_System_LibraryLoader",
+    # DwmGetWindowAttribute：检查窗口是否被 DWM 合成器 cloaked（不参与合成）
+    "Win32_Graphics_Dwm",
+    # PrintWindow：抓取**指定窗口**的完整内容（即使它被别的窗口盖住），
+    # 验证界面布局时用得上——桌面上的置顶小工具会一直挡住屏幕截图
+    "Win32_Storage_Xps",
+    # D3D11 + DXGI：验证 GPU 呈现能否出现在桌面层（决定 mpv 方案是否可行）
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    # Job Object：把 mpv 子进程绑到本进程的作业里，本进程被强杀时它一起走，
+    # 不会留下一个占着 GPU 解码器却没人管的孤儿进程
+    "Win32_System_JobObjects",
+    # OpenProcess：拿到 mpv 的进程句柄才能把它塞进作业
+    "Win32_System_Threading",
 ] }
 
 # 配置文件序列化

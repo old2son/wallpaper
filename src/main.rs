@@ -15,15 +15,22 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use test_wallpaper::platform::windows::window::{self, WindowConfig, WindowMode};
-use test_wallpaper::platform::windows::{desktop, dpi};
+use test_wallpaper::platform::windows::app_icon::IconImage;
+use test_wallpaper::platform::windows::mount::{self, MountOptions, MountReport, MountStrategy};
+use test_wallpaper::platform::windows::tray::{self, Tray, TrayCommand, TrayState};
+use test_wallpaper::platform::windows::window::{self, VideoConfig, WindowConfig, WindowMode};
+use test_wallpaper::platform::windows::{desktop, desktop_wallpaper, dpi, single_instance};
 use test_wallpaper::ui;
-use test_wallpaper::wallpaper::WallpaperHost;
+use test_wallpaper::wallpaper::model::{display_name, WallpaperFit, WallpaperKind};
+use test_wallpaper::wallpaper::{Service, WallpaperHost};
 
 /// `host` 子命令默认的存活时长。
 ///
 /// 全屏窗口会盖住整个桌面，给个默认上限，避免退出路径出问题时用户被困住。
 const DEFAULT_HOST_SECONDS: u64 = 12;
+
+/// 管理界面的窗口标题。`ui-close` / `ui-show` 靠它找窗口。
+const UI_WINDOW_TITLE: &str = "动态视频壁纸";
 
 fn main() -> Result<()> {
     test_wallpaper::logging::init();
@@ -46,6 +53,141 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("host") => run_host_command(&args[1..]),
+        Some("repair-desktop") => {
+            // 修复被 0x052C 催生的空壁纸层搞白的桌面。
+            desktop::ensure_utf8_console();
+            for line in mount::force_desktop_repaint()? {
+                println!("  {line}");
+            }
+            println!("已完成重绘请求");
+            Ok(())
+        }
+        Some("desk") => {
+            // 诊断：把屏幕网格的"像素 + 该点最上层窗口"一起打出来。
+            desktop::ensure_utf8_console();
+            let points = mount::sample_desktop_grid();
+            let desktop: Vec<_> = points
+                .iter()
+                .filter(|point| {
+                    let class = point.top_class;
+                    class.eq_ignore_ascii_case("SysListView32")
+                        || class.eq_ignore_ascii_case("SHELLDLL_DefView")
+                        || class.eq_ignore_ascii_case("WorkerW")
+                        || class.eq_ignore_ascii_case("Progman")
+                })
+                .collect();
+            println!(
+                "共 {} 个采样点，其中 {} 个落在桌面层",
+                points.len(),
+                desktop.len()
+            );
+            for point in &desktop {
+                let color = match point.rgb {
+                    Some((r, g, b)) => format!("#{r:02X}{g:02X}{b:02X}"),
+                    None => "读不到".to_string(),
+                };
+                println!(
+                    "  ({:>4},{:>4}) {color}  {} ",
+                    point.x, point.y, point.top_class
+                );
+            }
+            Ok(())
+        }
+        Some("fade-demo") => {
+            // 诊断：单独跑一次过渡，中途停在全黑。
+            //
+            // 存在的理由：过渡层是否真的盖住了桌面，只有"抓一张屏"能证明。
+            // 走轮播去验证要改配置、等几秒、还要抢管理器的锁，一次就得几分钟；
+            // 这里直接调用过渡层的公开接口，两秒内出结果。
+            desktop::ensure_utf8_console();
+            let half: u64 = args
+                .get(1)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(500);
+            let hold: u64 = args
+                .get(2)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(2000);
+
+            let cover = test_wallpaper::platform::windows::fade::cover(
+                std::time::Duration::from_millis(half),
+            )?;
+            println!("已淡至全黑（单侧 {half}ms），保持 {hold}ms，可以抓屏了");
+            std::thread::sleep(std::time::Duration::from_millis(hold));
+            cover.reveal();
+            println!("已淡入并销毁遮罩");
+            Ok(())
+        }
+        Some("capture") => {
+            // 纯 GDI 截屏。参数是输出路径，默认写到当前目录 screen.bmp。
+            desktop::ensure_utf8_console();
+            let path = args.get(1).map(String::as_str).unwrap_or("screen.bmp");
+            let (width, height) =
+                test_wallpaper::platform::windows::capture::capture_screen_to_bmp(
+                    std::path::Path::new(path),
+                )?;
+            println!("已保存 {path}（{width}x{height}）");
+            Ok(())
+        }
+        Some("capture-window") => {
+            // 只抓界面窗口本身。桌面上常有置顶的悬浮窗盖住半屏，
+            // 屏幕截图永远看不到被盖住的部分，验界面布局必须用这个。
+            desktop::ensure_utf8_console();
+            let path = args.get(1).map(String::as_str).unwrap_or("ui.bmp");
+            let (width, height) =
+                test_wallpaper::platform::windows::capture::capture_window_to_bmp(
+                    UI_WINDOW_TITLE,
+                    std::path::Path::new(path),
+                )?;
+            println!("已保存 {path}（{width}x{height}）");
+            Ok(())
+        }
+        Some("ui-close") => {
+            // 模拟用户点标题栏的 ×：投一条 WM_CLOSE。
+            // 这是验证"关窗 = 收进托盘，壁纸继续播"唯一能脚本化的入口。
+            desktop::ensure_utf8_console();
+            match window::find_top_level_by_title(UI_WINDOW_TITLE) {
+                Some(hwnd) => {
+                    window::request_close(hwnd);
+                    println!("已向界面窗口 0x{:08X} 投递关闭请求", hwnd as u32);
+                    println!("预期：窗口消失、托盘图标仍在、视频壁纸继续播放");
+                    Ok(())
+                }
+                None => bail!("没有找到标题为「{UI_WINDOW_TITLE}」的窗口，界面可能已经关闭"),
+            }
+        }
+        Some("ui-show") => {
+            // 走和"第二个实例启动"完全相同的路径：给托盘窗口发唤醒消息。
+            desktop::ensure_utf8_console();
+            match tray::find() {
+                Some(hwnd) => {
+                    if tray::request_show(hwnd) {
+                        println!("已请求托盘窗口 0x{:08X} 唤回界面", hwnd as u32);
+                        Ok(())
+                    } else {
+                        bail!("向托盘窗口投递唤醒消息失败")
+                    }
+                }
+                None => bail!("没有找到托盘窗口（程序没在运行？）"),
+            }
+        }
+        Some("ui-quit") => {
+            // 走和托盘菜单「退出程序」完全相同的分支，把退出链路脚本化：
+            // 请求退出 → 唤醒界面 → 界面发 Close → eframe 收尾 → 摘托盘 → 停壁纸。
+            desktop::ensure_utf8_console();
+            match tray::find() {
+                Some(hwnd) => {
+                    if tray::request_quit(hwnd) {
+                        println!("已请求退出（托盘窗口 0x{:08X}）", hwnd as u32);
+                        println!("预期：界面关闭、托盘图标消失、mpv 进程退出、桌面复原");
+                        Ok(())
+                    } else {
+                        bail!("向托盘窗口投递退出消息失败")
+                    }
+                }
+                None => bail!("没有找到托盘窗口（程序没在运行？）"),
+            }
+        }
         Some("-h" | "--help" | "help") => {
             print_help();
             Ok(())
@@ -55,26 +197,204 @@ fn main() -> Result<()> {
             bail!("未知子命令：{other}\n\n{}", help_text());
         }
         None => {
-            ui::run()?;
-            log::info!("主窗口已关闭，程序退出");
-            Ok(())
+            // 单实例保护：两个壁纸进程会各自催生壁纸层、各自挂窗口，
+            // 画面互相覆盖，退出时还会互相拆楼层。
+            match single_instance::acquire()? {
+                single_instance::Acquired::Owner(guard) => {
+                    // 必须绑到具名变量：写成 `_` 会立刻 drop，互斥量随即释放，
+                    // 保护形同虚设。
+                    let _guard = guard;
+                    run_desktop_app()
+                }
+                single_instance::Acquired::AlreadyRunning => {
+                    // 已有实例在跑：不要弹框报错，直接把它的界面叫出来——
+                    // 用户双击图标的本意几乎总是"我要看到界面"。
+                    log::info!("已有实例在运行，尝试唤回它的界面");
+                    if single_instance::wake_existing() {
+                        Ok(())
+                    } else {
+                        single_instance::notify_already_running();
+                        Ok(())
+                    }
+                }
+            }
         }
     }
 }
 
-/// `host` 子命令：创建宿主窗口并验证它。
+/// 完整的桌面程序：托盘 + 界面 + 壁纸，三者一起活到用户显式退出。
 ///
-/// 这是步骤 1 的验证入口。它**不挂载桌面**，只证明四件事：
-/// 窗口能建、尺寸/DPI 正确、棋盘格画上了、线程能干净退出。
+/// 顺序不能换：
+/// 1. 先建服务 —— 它负责恢复上次的壁纸，界面出现之前桌面就该是对的。
+/// 2. 再建托盘 —— 界面一关，唯一的入口就是托盘；托盘起不来时必须立刻报错，
+///    否则用户关掉界面后既看不到图标也停不掉壁纸。
+/// 3. 最后进界面事件循环 —— 它是阻塞的，且**只有一次机会**（见下）。
+///
+/// # 为什么界面只能跑一次
+///
+/// winit 的 `EVENT_LOOP_CREATED` 是进程级的：一个进程只能建一个事件循环，
+/// 而且只在 web 平台会复位。eframe 的 `run_native` 内部就要建事件循环，
+/// 所以"关掉窗口再重新打开"在本进程内做不到。
+///
+/// 这也决定了整个交互模型：**关窗 = 隐藏**，不是销毁重建。
+fn run_desktop_app() -> Result<()> {
+    let (service, startup) = Service::bootstrap();
+
+    // 封面只解码一次：托盘线程拿 32px 的副本、界面拿 128px 的原图。
+    // 放在这里而不是各个模块内部，是为了让"用哪张图"只有一个答案。
+    let icon = IconImage::load(128);
+
+    let mut tray = Tray::start(
+        Box::new({
+            let service = service.clone();
+            move || tray_state(&service)
+        }),
+        Box::new({
+            let service = service.clone();
+            move |command| handle_tray_command(&service, command)
+        }),
+        Some(icon.clone()),
+    )
+    .context("创建托盘图标失败")?;
+
+    ui::run(service.clone(), startup, Some(icon))?;
+
+    // 走到这里说明界面是**真的**被关掉了（托盘的「退出程序」或页脚的按钮）。
+    log::info!("界面已关闭，开始收尾");
+    tray.shutdown();
+    service.shutdown();
+    log::info!("已退出");
+    Ok(())
+}
+
+/// 托盘打开菜单时读的状态快照。
+///
+/// 读的是服务里那份小快照，不是管理器本体：界面上正在设置壁纸时管理器锁
+/// 在后台线程手里，直接问管理器会让菜单卡住一两秒才弹出来。
+/// 快照由界面每帧刷新、后台动作结束时也会刷新，足够新。
+fn tray_state(service: &Service) -> TrayState {
+    let view = service.view();
+    let paused = view.paused;
+    let kind = view.active_kind;
+
+    // 摘要放在菜单第一行（灰色不可点），一眼能看出现在是什么状态。
+    let summary = if service.busy().is_some() {
+        "正在设置壁纸…".to_string()
+    } else {
+        match kind {
+            Some(WallpaperKind::Video) => {
+                let state = if paused { "已暂停" } else { "正在播放" };
+                match view.video.as_deref() {
+                    Some(path) => format!("{state} · {}", display_name(path)),
+                    None => state.to_string(),
+                }
+            }
+            Some(WallpaperKind::Image) => match view.image.as_deref() {
+                Some(path) => format!("图片壁纸 · {}", display_name(path)),
+                None => "图片壁纸".to_string(),
+            },
+            None => "未设置壁纸".to_string(),
+        }
+    };
+
+    TrayState {
+        // 「暂停」只对视频有意义：静态图没有画面在走，暂停了也看不出区别。
+        // 图片时只亮「停止壁纸」，那个对两者都成立。
+        has_video: kind == Some(WallpaperKind::Video),
+        paused,
+        summary,
+    }
+}
+
+/// 执行托盘菜单命令。
+///
+/// 这些操作和界面里的按钮走**同一套**管理器方法，不存在"托盘改不了界面设的
+/// 状态"这类分叉。
+fn handle_tray_command(service: &Service, command: TrayCommand) {
+    match command {
+        TrayCommand::ShowUi => service.request_show(),
+        TrayCommand::TogglePause => {
+            {
+                let mut manager = service.manager();
+                let paused = manager.is_paused();
+                if let Err(err) = manager.set_paused(!paused) {
+                    log::warn!("托盘切换暂停失败：{err:#}");
+                }
+            }
+            // 尽快把新状态写进快照，下次打开菜单才是对的。
+            service.refresh_view();
+        }
+        TrayCommand::StopVideo => {
+            {
+                let mut manager = service.manager();
+                if let Err(err) = manager.stop_wallpaper() {
+                    log::warn!("托盘停止壁纸失败：{err:#}");
+                }
+            }
+            service.refresh_view();
+        }
+        TrayCommand::Quit => service.request_quit(),
+    }
+}
+
+/// `host` 子命令：创建宿主窗口，可选挂进桌面层。
+///
+/// 两个用途：
+/// - 不带 `--mount`：验证窗口本身（步骤 1）——尺寸、DPI、绘制、线程退出。
+/// - 带 `--mount`：验证桌面挂载（步骤 2）——图标可点、其它窗口能覆盖、退出复原。
 fn run_host_command(args: &[String]) -> Result<()> {
     let mut mode = WindowMode::Fullscreen;
     // None 表示不限时，需要在命令行显式用 --seconds 0 指定。
     let mut auto_close_secs: Option<u64> = Some(DEFAULT_HOST_SECONDS);
+    // None = 不挂载；Some(..) = 按给定参数挂载。
+    let mut mount_options: Option<MountOptions> = None;
+    // 要播放的视频 / 动图。None = 只画棋盘格。
+    let mut video: Option<std::path::PathBuf> = None;
+    // 验收用截屏：(输出路径, 等待秒数)。等待是为了让 mpv 出第一帧。
+    let mut capture: Option<(String, u64)> = None;
+    let mut capture_delay: u64 = 3;
 
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--windowed" => mode = WindowMode::Windowed,
+            // 实验开关：24H2 上"挂哪一层、要不要分层"存在多种说法，
+            // 这四组参数能在同一台机器上实测出结论。
+            // 这几个开关是**可叠加**的：分层方式与目标层是两个独立维度，
+            // 叠加起来才能做对照实验（例如"非分层 + Progman"）。
+            "--mount" => {
+                mount_options.get_or_insert_with(MountOptions::default);
+            }
+            "--mount-plain" => {
+                mount_options
+                    .get_or_insert_with(MountOptions::default)
+                    .layered = false;
+            }
+            "--mount-layered" => {
+                mount_options
+                    .get_or_insert_with(MountOptions::default)
+                    .layered = true;
+            }
+            "--mount-workerw" => {
+                mount_options
+                    .get_or_insert_with(MountOptions::default)
+                    .force = Some(MountStrategy::WorkerWUnderProgman);
+            }
+            "--mount-progman" => {
+                mount_options
+                    .get_or_insert_with(MountOptions::default)
+                    .force = Some(MountStrategy::ProgmanBelowDefView);
+            }
+            "--mount-defview" => {
+                mount_options
+                    .get_or_insert_with(MountOptions::default)
+                    .force = Some(MountStrategy::DefViewUnderIcons);
+            }
+            "--mount-bottom" => {
+                mount_options
+                    .get_or_insert_with(MountOptions::default)
+                    .force = Some(MountStrategy::TopLevelBehindDesktop);
+            }
             "--seconds" => {
                 let raw = args.get(index + 1).context("--seconds 后面要跟一个秒数")?;
                 let value: u64 = raw
@@ -82,6 +402,37 @@ fn run_host_command(args: &[String]) -> Result<()> {
                     .with_context(|| format!("`{raw}` 不是合法的秒数"))?;
                 // 0 单独约定为"不限时"：排查问题时需要窗口一直挂着慢慢观察。
                 auto_close_secs = (value > 0).then_some(value);
+                index += 1;
+            }
+            "--video" => {
+                let raw = args
+                    .get(index + 1)
+                    .context("--video 后面要跟一个视频文件路径")?;
+                let path = std::path::PathBuf::from(raw);
+                // 测试源（`av://lavfi:...`）不是文件。只在显式写了协议前缀时放行，
+                // 这样正常路径仍然严格校验——"路径打错"应该在建窗口之前就被拒绝，
+                // 而不是等 mpv 起不来再报错。
+                let is_uri = raw.starts_with("av://") || raw.starts_with("lavfi://");
+                if !is_uri && !path.is_file() {
+                    bail!("--video 指向的文件不存在：{}", path.display());
+                }
+                video = Some(path);
+                index += 1;
+            }
+            "--capture" => {
+                let raw = args
+                    .get(index + 1)
+                    .context("--capture 后面要跟一个输出路径")?;
+                capture = Some((raw.clone(), 3));
+                index += 1;
+            }
+            "--capture-delay" => {
+                let raw = args
+                    .get(index + 1)
+                    .context("--capture-delay 后面要跟一个秒数")?;
+                capture_delay = raw
+                    .parse()
+                    .with_context(|| format!("`{raw}` 不是合法的秒数"))?;
                 index += 1;
             }
             "-h" | "--help" => {
@@ -93,12 +444,44 @@ fn run_host_command(args: &[String]) -> Result<()> {
         index += 1;
     }
 
+    let mount_to_desktop = mount_options.is_some();
+    if mount_to_desktop && !mode.is_fullscreen() {
+        // 挂一个 960x540 的窗口进桌面只会得到一张小图，没有验证价值，
+        // 而且会让人误以为挂载失败。直接拒绝比"悄悄忽略"清楚。
+        bail!("--mount 系列参数只能配全屏模式使用（不要同时给 --windowed）");
+    }
+
     // 控制台默认代码页是 GBK，不切成 UTF-8 中文会乱码。
     desktop::ensure_utf8_console();
 
-    println!("== 步骤 1 · 宿主窗口验证 ==");
-    println!("模式：{}", mode.label());
-    if mode.is_fullscreen() {
+    let has_video = video.is_some();
+
+    println!(
+        "== 步骤 {} · {} ==",
+        match (has_video, mount_to_desktop) {
+            (true, true) => "3（视频 + 挂载）",
+            (true, false) => "3（视频播放）",
+            (false, true) => "2（挂载）",
+            (false, false) => "1",
+        },
+        if has_video {
+            "视频壁纸验证"
+        } else {
+            "宿主窗口验证"
+        }
+    );
+    println!(
+        "模式：{}",
+        if mount_to_desktop {
+            "全屏 + 挂载到桌面层"
+        } else {
+            mode.label()
+        }
+    );
+    if mount_to_desktop {
+        println!("说明：窗口会真正挂到桌面图标之后，桌面层级被改动。");
+        println!("      退出时会自动解挂并让桌面重绘，退出后会做前后像素对比确认已复原。");
+    } else if mode.is_fullscreen() {
         println!("说明：窗口覆盖主屏但**未挂载**桌面层，桌面结构与 Explorer 不受影响。");
     }
     match auto_close_secs {
@@ -107,13 +490,33 @@ fn run_host_command(args: &[String]) -> Result<()> {
     }
     println!();
 
+    // 挂载会改动桌面层级，先拍一张快照，退出后再拍一张对比。
+    // 这是唯一能证明"桌面真的复原了"的客观依据——窗口属性看不出来。
+    let before = mount_to_desktop.then(mount::snapshot_desktop);
+    if before.is_some() {
+        println!("已记录挂载前的桌面像素快照（用于退出后比对）");
+    }
+
     let config = WindowConfig {
         mode,
+        mount: mount_options,
         auto_close: auto_close_secs.map(Duration::from_secs),
+        // 命令行验证通道用和界面一致的默认：音量 50、静音。
+        // 这里不读用户配置——`host` 子命令是排查工具，行为必须可复现，
+        // 不能被用户在界面里调过的音量带偏。
+        video: video.map(|path| VideoConfig {
+            path,
+            volume: 50,
+            muted: true,
+        }),
+        // `host` 子命令是手工验证通道：让窗口点一下就退出，
+        // 用户不会被一个盖住桌面的窗口困住。
+        close_on_click: true,
     };
 
     let started = std::time::Instant::now();
-    let host = WallpaperHost::start(config)?;
+    // 命令行验证通道固定用「填充」：它要可复现，不能被用户配置带偏。
+    let host = WallpaperHost::start(config, WallpaperFit::Fill)?;
     let info = host.info();
     let ready_ms = started.elapsed().as_millis();
 
@@ -129,32 +532,208 @@ fn run_host_command(args: &[String]) -> Result<()> {
     );
     println!("  线程    wallpaper-host（消息循环运行在其中）");
 
-    // 绘制自检：采样两个相邻格子的中心，颜色必须分别等于两块设计底色。
-    let check = window::check_checkerboard(&info);
-    match (check.first, check.second) {
-        (Some(a), Some(b)) => println!(
-            "  绘制    格(0,0)={} 格(1,0)={} 格边长={}px → {}",
-            hex(a),
-            hex(b),
-            check.cell,
-            if check.passed() {
-                "棋盘格已正确绘制 ✅"
-            } else {
-                "颜色与预期不符 ❌"
-            }
-        ),
-        _ => println!("  绘制    读不到窗口像素（GetPixel 返回 CLR_INVALID），跳过自检"),
+    // 视频壁纸：先把播放器的事实打出来（文件、进程号、日志位置）。
+    // 进程号是有用的：出问题时用户能去任务管理器确认 mpv 到底起没起来。
+    if let Some(video) = host.video_report() {
+        println!("  视频    {}", video.file.display());
+        println!(
+            "  mpv     pid {} ｜ 日志 {}",
+            video.mpv_pid,
+            video.log_path.display()
+        );
+    }
+
+    if let Some(report) = host.mount_report() {
+        print_mount_report(report);
+        println!();
+        if has_video {
+            println!("请现在确认：桌面上是正在播放的视频，图标在视频之上、能点能拖、能双击打开。");
+        } else {
+            println!("请现在确认桌面表现：图标能点能拖、双击能打开、打开别的窗口能盖住壁纸。");
+        }
+    } else if host.video_report().is_none() {
+        // 绘制自检只对棋盘格有意义：播视频时画面内容由 mpv 决定，
+        // 拿固定色去比对只会误报。
+        let check = window::check_checkerboard(&info);
+        match (check.first, check.second) {
+            (Some(a), Some(b)) => println!(
+                "  绘制    格(0,0)={} 格(1,0)={} 格边长={}px → {}",
+                hex(a),
+                hex(b),
+                check.cell,
+                if check.passed() {
+                    "棋盘格已正确绘制 ✅"
+                } else {
+                    "颜色与预期不符 ❌"
+                }
+            ),
+            _ => println!("  绘制    读不到窗口像素（GetPixel 返回 CLR_INVALID），跳过自检"),
+        }
     }
 
     println!();
     println!("等待窗口关闭…");
+
+    // 验收截屏：在宿主线程跑消息循环的同时，从主线程抓一张全屏图。
+    //
+    // 放在这里而不是宿主线程里，是因为宿主线程正阻塞在 GetMessageW 上；
+    // 而截屏是纯 GDI 调用，任意线程都能做，不需要窗口句柄。
+    // 等待是必需的：mpv 从进程启动到第一帧上屏实测要 300~600ms。
+    if let Some((path, _)) = &capture {
+        std::thread::sleep(Duration::from_secs(capture_delay));
+        match test_wallpaper::platform::windows::capture::capture_screen_to_bmp(
+            std::path::Path::new(path),
+        ) {
+            Ok((width, height)) => println!("已截屏 {path}（{width}x{height}）"),
+            Err(err) => println!("截屏失败：{err:#}"),
+        }
+    }
+
     let code = host.join()?;
 
     println!(
         "宿主线程已退出（消息循环返回 {code}），窗口已销毁，总耗时 {} ms",
         started.elapsed().as_millis()
     );
+
+    if let Some(before) = before {
+        verify_desktop_restored(&before);
+    }
     Ok(())
+}
+
+/// 打印挂载自检结果。每项都是可独立验证的事实，不是笼统的"成功"。
+fn print_mount_report(report: &MountReport) {
+    println!();
+    println!("== 桌面挂载自检 ==");
+    println!("  策略      {}", report.strategy.label());
+    println!(
+        "  目标窗口  {} 0x{:08X}",
+        report.target_class, report.target as u32
+    );
+    if let Some(defview) = report.defview {
+        println!("  图标层    0x{:08X}", defview as u32);
+    }
+    for line in &report.spawn_log {
+        println!("  壁纸层    {line}");
+    }
+    println!(
+        "  父窗口    {}",
+        check_mark(report.parent_ok, "GetParent 等于目标")
+    );
+    println!(
+        "  子窗口    {}",
+        check_mark(report.child_style_ok, "WS_CHILD 已置位")
+    );
+    println!(
+        "  Z 序      {}",
+        match report.z_order_ok {
+            Some(true) => "✅ 位于图标层之下".to_string(),
+            Some(false) => "❌ 跑到图标层上面了（会挡住点击）".to_string(),
+            None => "… 无法判定层级关系".to_string(),
+        }
+    );
+    println!(
+        "  命中测试  {}（桌面中心命中 {}）",
+        check_mark(report.hit_test_ok, "点击未被壁纸截走"),
+        if report.hit_test_class.is_empty() {
+            "无窗口"
+        } else {
+            &report.hit_test_class
+        }
+    );
+    println!(
+        "  屏幕像素  {}",
+        if report.paint_checked {
+            format!(
+                "{}{}",
+                report.paint_summary(),
+                if report.paint_matched > 0 {
+                    "  ✅ 画面确实在屏幕上"
+                } else {
+                    "  ← 画面没上去或被擦掉"
+                }
+            )
+        } else {
+            format!(
+                "{}（未指定期望色，仅记录，不参与判定）",
+                report.paint_summary()
+            )
+        }
+    );
+    for line in &report.paint_detail {
+        println!("             {line}");
+    }
+    if report.window_paint_readable > 0 {
+        println!(
+            "  窗口 DC   {}/{} 个采样点正确（说明绘制本身{}）",
+            report.window_paint_matched,
+            report.window_paint_readable,
+            if report.window_paint_matched == report.window_paint_readable {
+                "没问题，问题在合成/层级"
+            } else {
+                "也有问题"
+            }
+        );
+    }
+    println!(
+        "  DWM 合成  {}",
+        match report.dwm_cloaked {
+            Some(0) => "✅ 未被 cloaked（正常参与合成）".to_string(),
+            Some(other) => format!("❌ 被 cloaked（标志={other}），画面必然不可见"),
+            None => "… 查询失败（系统不支持该属性）".to_string(),
+        }
+    );
+    println!(
+        "  结论      {}",
+        if report.passed() {
+            "挂载通过 ✅"
+        } else {
+            "挂载后自检未全部通过 ❌"
+        }
+    );
+}
+
+/// 退出后确认桌面复原：对比挂载前后的屏幕像素。
+///
+/// 只比"两次都属于桌面层"的点，避免中途开关窗口造成误判。
+fn verify_desktop_restored(before: &mount::ScreenSnapshot) {
+    let after = mount::snapshot_desktop();
+    let (compared, changed) = before.diff(&after);
+
+    println!();
+    println!("== 桌面复原校验 ==");
+    if compared == 0 {
+        println!("  无可用采样点（桌面被窗口完全遮挡），跳过比对");
+        return;
+    }
+    if changed == 0 {
+        println!("  {compared} 个采样点与挂载前一致 → 桌面已复原 ✅");
+        return;
+    }
+
+    println!("  {compared} 个采样点里有 {changed} 个与挂载前不同，尝试重放壁纸强制重绘…");
+    // WorkerW 不会自己重画被腾出的区域，重放一次 SPI 让 Explorer 把壁纸铺回去。
+    // 只带 SENDCHANGE，不动用户配置。
+    if desktop_wallpaper::repaint_desktop() {
+        let repaired = mount::snapshot_desktop();
+        let (_, still) = before.diff(&repaired);
+        println!(
+            "  重放壁纸后：{}",
+            if still == 0 {
+                "已复原 ✅".to_string()
+            } else {
+                format!("仍有 {still} 个点不同，请运行 `cargo run -- probe` 检查桌面结构")
+            }
+        );
+    } else {
+        println!("  重放壁纸失败（可能当前是纯色壁纸）。请肉眼确认桌面是否正常。");
+    }
+}
+
+/// `✅` / `❌` + 说明。
+fn check_mark(ok: bool, what: &str) -> String {
+    format!("{} {what}", if ok { "✅" } else { "❌" })
 }
 
 /// `(r, g, b)` 格式化成 `#RRGGBB`。
@@ -173,10 +752,19 @@ fn help_text() -> String {
 用法:
     test-wallpaper                启动管理界面
     test-wallpaper host           创建宿主窗口做验证（全屏，12 秒后自动关闭）
-    test-wallpaper host --windowed  同上，但用普通窗口（调试通道）
+    test-wallpaper host --mount   同上，并挂载到桌面图标之后（步骤 2，会改动桌面层级）
+    test-wallpaper host --windowed  同上，但用普通窗口（调试通道，不挂载）
     test-wallpaper host --seconds 30  自定义存活时长，0 = 不限时
     test-wallpaper probe          打印桌面窗口结构（只读，不改动桌面）
     test-wallpaper probe all      同上，连不可见的辅助窗口一起打印
+    test-wallpaper capture a.bmp  抓一张屏（纯 GDI，用于客观核对画面）
+    test-wallpaper capture-window ui.bmp  只抓界面窗口（被置顶窗盖住也能抓全）
+    test-wallpaper ui-close       模拟点界面标题栏的 ×（验证「收进托盘，壁纸继续播」）
+    test-wallpaper ui-show        让正在运行的程序把界面显示出来（走托盘 IPC）
+    test-wallpaper ui-quit        让正在运行的程序退出（等同于托盘「退出程序」）
+    test-wallpaper repair-desktop 修复桌面壁纸（隐藏并重绘壁纸层）
+    test-wallpaper desk           诊断：打印桌面层采样点的像素与窗口
+    test-wallpaper fade-demo [单侧毫秒] [保持毫秒]  诊断：单独跑一次黑场过渡（停在全黑，可抓屏）
     test-wallpaper --help         显示本帮助
 "
     .to_string()
@@ -184,16 +772,29 @@ fn help_text() -> String {
 
 fn host_help_text() -> String {
     "\
-test-wallpaper host —— 创建壁纸宿主窗口（步骤 1 验证）
+test-wallpaper host —— 创建壁纸宿主窗口（步骤 1 / 2 / 3 验证）
 
 参数:
-    --windowed        用 960x540 的普通窗口显示，不覆盖桌面
+    --video <路径>    在窗口里播放视频 / 动图（mp4 webm mkv mov gif 都行）
+    --windowed        用 960x540 的普通窗口显示，不覆盖桌面（调试通道）
+    --mount           全屏创建后挂载到桌面图标之后（步骤 2）
+    --mount-plain     不加 WS_EX_LAYERED（默认就是不加，保留开关做对照）
+    --mount-layered   加 WS_EX_LAYERED（GDI 对照实验用；会挡死 DXGI 呈现）
+    --mount-defview   同上，强制挂 DefView 之下、图标列表之上（兜底通道）
+    --mount-progman   同上，强制挂 Progman（官方文档描述的兜底路线）
+    --mount-bottom    不挂载，把顶层窗口压到 Z 序最底（实验方案）
+    --mount-workerw   同上，强制挂 Progman 下的 WorkerW（会发 0x052C，可能弄白桌面）
     --seconds <N>     存活 N 秒后自动关闭；N=0 表示一直显示
+    --capture <路径>  第 3 秒抓一张全屏截图（验收用，配合 --capture-delay 调整）
+    --capture-delay <N>  截图前等待的秒数，默认 3
     -h, --help        显示本帮助
 
-关闭方式: 点击窗口 / 右键 / 按 ESC / 定时器
+关闭方式: 点击窗口 / 右键 / 按 ESC / 定时器（挂载后点击落在图标层，只有定时器和 ESC 有效）
 
-注意: 这一步只建窗口，不挂载到桌面层。桌面图标与 Explorer 不受影响。
+注意:
+    不带 --mount 时只建窗口，桌面图标与 Explorer 不受影响。
+    带 --mount 时会真的改桌面层级，退出时自动解挂并重绘桌面。
+    --video 需要 mpv：放在 vendor/mpv/mpv.exe，或用 WB_MPV_PATH 指定。
 "
     .to_string()
 }

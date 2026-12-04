@@ -469,22 +469,35 @@ unsafe fn collect(
         return node;
     }
 
-    let mut child = unsafe { GetWindow(hwnd, GW_CHILD) }.unwrap_or_default();
-    while !child.0.is_null() {
-        *budget -= 1;
-        node.children
-            .push(unsafe { collect(child, depth + 1, visited, budget) });
+    for child in unsafe { children_of(hwnd) } {
         if *budget == 0 {
             break;
         }
-        // GW_HWNDNEXT = Z 序上的下一个兄弟。
-        child = unsafe { GetWindow(child, GW_HWNDNEXT) }.unwrap_or_default();
+        *budget -= 1;
+        node.children
+            .push(unsafe { collect(child, depth + 1, visited, budget) });
     }
 
     node
 }
 
-unsafe fn class_name(hwnd: HWND) -> String {
+/// 枚举直接子窗口，顺序即 Z 序（第一个最靠上）。
+///
+/// 抽成独立函数是因为挂载逻辑（[`super::mount`]）也要用它：挂载前必须知道
+/// `SHELLDLL_DefView` 和 `WorkerW` 的兄弟顺序，否则没法判断该往哪一层塞。
+pub(crate) unsafe fn children_of(hwnd: HWND) -> Vec<HWND> {
+    let mut list = Vec::new();
+    // GW_CHILD = 第一个子窗口，之后用 GW_HWNDNEXT 沿 Z 序往后走。
+    let mut child = unsafe { GetWindow(hwnd, GW_CHILD) }.unwrap_or_default();
+    while !child.0.is_null() {
+        list.push(child);
+        child = unsafe { GetWindow(child, GW_HWNDNEXT) }.unwrap_or_default();
+    }
+    list
+}
+
+/// 读取窗口类名。空字符串表示取不到（句柄失效或权限不足）。
+pub(crate) unsafe fn class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
     if len <= 0 {
@@ -606,6 +619,95 @@ pub fn format_flags(style: u32, ex_style: u32) -> String {
 pub fn ensure_utf8_console() {
     // 65001 = CP_UTF8
     let _ = unsafe { windows::Win32::System::Console::SetConsoleOutputCP(65001) };
+}
+
+/// 主显示器的工作区（扣掉任务栏）与系统 DPI 缩放。
+///
+/// 界面窗口要靠它居中。用**工作区**而不是显示器全尺寸：后者会把任务栏
+/// 高度也算进去，窗口垂直方向会偏下小半个任务栏。
+#[derive(Debug, Clone, Copy)]
+pub struct WorkArea {
+    /// 工作区左上角的物理像素坐标。
+    pub x: i32,
+    pub y: i32,
+    /// 工作区的物理像素尺寸。
+    pub width: i32,
+    pub height: i32,
+    /// 系统 DPI 缩放（96 DPI = 1.0）。
+    pub scale: f32,
+}
+
+/// 读主显示器工作区。取不到时返回 `None`，由调用方决定退化成什么样。
+///
+/// 只读：`MonitorFromPoint` + `GetMonitorInfoW`，不改任何系统状态。
+pub fn primary_work_area() -> Option<WorkArea> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    };
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+
+    // 主显示器的原点永远是 (0,0)，所以用它来找主屏最省事。
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    if monitor.is_invalid() {
+        return None;
+    }
+
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: monitor 来自 MonitorFromPoint，info 是已初始化、cbSize 正确的结构体。
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.0 == 0 {
+        return None;
+    }
+
+    // GetDpiForSystem 要求进程已是 DPI 感知的（本程序在启动最早处就声明了）。
+    let dpi = unsafe { GetDpiForSystem() };
+    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+
+    let work = info.rcWork;
+    Some(WorkArea {
+        x: work.left,
+        y: work.top,
+        width: work.right - work.left,
+        height: work.bottom - work.top,
+        scale,
+    })
+}
+
+/// 标准可调边框窗口的外框尺寸（物理像素）。
+///
+/// 客户区尺寸不等于窗口在屏幕上占的矩形：标题栏和边框会额外吃掉几十像素。
+/// 要让**外框**在屏幕上真正居中，得先把客户区换算成外框——否则窗口中心会
+/// 偏右下（实测 100% DPI 下差 8px / 20px）。
+///
+/// 用 `AdjustWindowRectExForDpi` 而不是自己加常量：边框宽度随系统主题和
+/// DPI 变，写死 8px 在 150% 缩放下就错了。
+pub fn frame_size(client_width: i32, client_height: i32, dpi: u32) -> (i32, i32) {
+    use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
+    use windows::Win32::UI::WindowsAndMessaging::{WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: client_width,
+        bottom: client_height,
+    };
+
+    // SAFETY: rect 是合法的可写 RECT；样式取系统定义的常量。
+    // 调用失败时 rect 保持原样，退化成"没有边框"，最多偏几像素。
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(
+            &mut rect,
+            WS_OVERLAPPEDWINDOW,
+            false,
+            WINDOW_EX_STYLE(0),
+            dpi,
+        );
+    }
+
+    (rect.right - rect.left, rect.bottom - rect.top)
 }
 
 #[cfg(test)]

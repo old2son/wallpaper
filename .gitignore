@@ -20,7 +20,15 @@ Thumbs.db
 
 # 调试与临时文件
 *.log
+*.bmp
 /backup
+
+# 第三方二进制：mpv 便携版约 120MB，按 README 的说明自行下载
+/vendor/
+
+# 本地测试素材（视频/动图体积大，不入库）
+/test1.mp4
+/test1.gif
 
 # 本地工作区记忆（AI 会话记录，不入库）
 .workbuddy/
