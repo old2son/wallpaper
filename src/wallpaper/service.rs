@@ -475,7 +475,7 @@ impl Service {
         self.spawn_task(what, move |manager| {
             TaskResult::Applied(
                 manager
-                    .apply_wallpaper(&path)
+                    .apply_wallpaper(&path, None)
                     .map_err(|err| format!("{err:#}")),
             )
         })

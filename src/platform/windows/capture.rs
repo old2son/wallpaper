@@ -263,6 +263,7 @@ fn find_largest_by_title(title: &str) -> Option<windows::Win32::Foundation::HWND
             windows::Win32::Foundation::LPARAM(&mut finder as *mut Finder as isize),
         )
     };
+
     finder.best
 }
 

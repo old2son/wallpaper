@@ -151,6 +151,20 @@ pub struct VideoConfig {
     pub muted: bool,
 }
 
+/// 窗口里要显示的内容。
+///
+/// 图片和视频是两条完全不同的渲染路径：图片走我们自己的 Direct2D 渲染器
+/// （[`super::image_view`]），视频/动图交给 mpv。用枚举而不是两个
+/// `Option<路径>`：后者允许"两个都设"这种没有意义的状态，而运行时只能
+/// 靠约定去处理它。
+#[derive(Debug, Clone)]
+pub enum WindowContent {
+    /// 静态图片（png / jpg / bmp / webp / tiff）。
+    Image(std::path::PathBuf),
+    /// 视频或动图，交给 mpv 播放。
+    Video(VideoConfig),
+}
+
 /// 创建窗口的参数。
 #[derive(Debug, Clone)]
 pub struct WindowConfig {
@@ -165,11 +179,11 @@ pub struct WindowConfig {
     /// 默认 `None`：窗口验证（步骤 1）和挂载验证（步骤 2）必须是两个独立
     /// 可复现的步骤，出问题时才能区分是窗口的问题还是挂载的问题。
     pub mount: Option<crate::platform::windows::mount::MountOptions>,
-    /// 要在窗口里播放的视频。`None` 表示这个窗口只画棋盘格（验证用）。
+    /// 要在窗口里显示的内容。`None` 表示这个窗口只画棋盘格（验证用）。
     ///
-    /// 这里只存参数、不存播放器：播放器必须在**窗口所属线程**里创建
-    /// （它要拿到最终形态的 HWND），然后活到消息循环结束。
-    pub video: Option<VideoConfig>,
+    /// 这里只存参数、不存渲染器：渲染器和窗口一样，必须在**窗口所属线程**
+    /// 创建（它要拿到最终形态的 HWND），然后活到消息循环结束。
+    pub content: Option<WindowContent>,
     /// 未挂载时，鼠标点击是否关闭窗口。
     ///
     /// 验证通道（`host` 子命令）需要一个"点一下就退出"的全屏窗口，否则
@@ -184,7 +198,7 @@ impl Default for WindowConfig {
             mode: WindowMode::Fullscreen,
             auto_close: Some(Duration::from_secs(12)),
             mount: None,
-            video: None,
+            content: None,
             close_on_click: true,
         }
     }

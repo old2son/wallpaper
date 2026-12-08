@@ -23,6 +23,7 @@
 //! 硬塞就得自己管理堆内存的生命周期。队列没有这个限制，消息只负责"叫一声"。
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::model::WallpaperFit;
 
@@ -38,8 +39,16 @@ pub enum PlayerCommand {
     SetVolume(u8),
     /// 设置静音。
     SetMuted(bool),
-    /// 换一个视频继续播（复用同一个窗口和 mpv 进程，不重建、不重挂）。
-    Load(PathBuf),
+    /// 换一张壁纸（复用同一个窗口，不重建、不重挂）。
+    ///
+    /// `fade` 是交叉溶解的时长：`Some` 时新旧两张在壁纸层内混合过渡，
+    /// `None` 时直接换。视频目标忽略这个字段（mpv 播的内容我们插不进去手）。
+    Load {
+        /// 目标文件（图片走自绘渲染器，视频/动图走 mpv）。
+        path: PathBuf,
+        /// 溶解时长；`None` = 直接切换。
+        fade: Option<Duration>,
+    },
     /// 改画面契合度。只是几个运行时属性，不重新 load。
     SetFit(WallpaperFit),
 }
@@ -53,7 +62,12 @@ impl PlayerCommand {
             Self::SetPaused(paused) => format!("暂停={paused}"),
             Self::SetVolume(volume) => format!("音量={volume}"),
             Self::SetMuted(muted) => format!("静音={muted}"),
-            Self::Load(path) => format!("切换={}", path.display()),
+            Self::Load { path, fade } => match fade {
+                Some(duration) => {
+                    format!("切换={}（溶解 {}ms）", path.display(), duration.as_millis())
+                }
+                None => format!("切换={}", path.display()),
+            },
             Self::SetFit(fit) => format!("铺法={}", fit.label()),
         }
     }
@@ -67,7 +81,10 @@ mod tests {
     fn 命令可以跨线程克隆传递() {
         // 命令要经 mpsc 发到宿主线程。这里用真实的线程验证 `Send`：
         // 编译期就要求它，但运行时跑一遍能同时确认克隆后内容一致。
-        let command = PlayerCommand::Load(PathBuf::from(r"D:\v\a.mp4"));
+        let command = PlayerCommand::Load {
+            path: PathBuf::from(r"D:\v\a.mp4"),
+            fade: Some(Duration::from_millis(500)),
+        };
         let copy = command.clone();
         let handle = std::thread::spawn(move || copy);
 
@@ -77,8 +94,13 @@ mod tests {
     #[test]
     fn 日志描述里带得上关键信息() {
         // 切视频时如果日志只写"切换"，出问题根本不知道切到了哪个文件。
-        let label = PlayerCommand::Load(PathBuf::from(r"D:\videos\clip.mp4")).label();
+        let label = PlayerCommand::Load {
+            path: PathBuf::from(r"D:\videos\clip.mp4"),
+            fade: Some(Duration::from_millis(500)),
+        }
+        .label();
         assert!(label.contains("clip.mp4"), "实际是：{label}");
+        assert!(label.contains("500ms"), "溶解时长要能一眼看出来：{label}");
 
         assert_eq!(PlayerCommand::SetVolume(40).label(), "音量=40");
     }

@@ -55,9 +55,12 @@ pub fn pick_folder(title: &str) -> Result<Option<PathBuf>> {
 
 /// 一次选多个文件（轮播清单用），返回选中的全部路径。
 ///
+/// `filters` 是下拉框里的若干行，每项是 `(显示名, 匹配规则)`：轮播清单同时收
+/// 图片和视频，给成"图片与视频 / 图片 / 视频"三行，用户想只看视频时能切过去。
+///
 /// 用户取消时返回空清单，而不是错误——"没选"是正常操作。
-pub fn pick_files(title: &str, name: &str, spec: &str) -> Result<Vec<PathBuf>> {
-    with_com(|| pick_files_inner(title, name, spec))
+pub fn pick_files(title: &str, filters: &[(&str, &str)]) -> Result<Vec<PathBuf>> {
+    with_com(|| pick_files_inner(title, filters))
 }
 
 /// 在已初始化 COM（STA）的前提下执行 `body`。
@@ -87,24 +90,28 @@ fn with_com<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
 /// `extra` 是调用方额外要加的选项位（多选、选目录…）。
 fn build_open_dialog(
     title_text: &str,
-    name: &str,
-    spec: &str,
+    filters: &[(&str, &str)],
     extra: windows::Win32::UI::Shell::FILEOPENDIALOGOPTIONS,
 ) -> Result<IFileOpenDialog> {
     let dialog: IFileOpenDialog =
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
             .context("创建系统文件对话框失败")?;
 
-    // 坑 2：`SetFileTypes` 接收的是**数组指针**，所以这些宽字符串必须活到调用结束，
-    // 提前 drop 会变成悬垂指针。下面的局部变量刚好覆盖到这次调用结束。
-    if !spec.is_empty() {
-        let filter_name = to_wide(name);
-        let filter_spec = to_wide(spec);
-        let filters = [COMDLG_FILTERSPEC {
-            pszName: PCWSTR(filter_name.as_ptr()),
-            pszSpec: PCWSTR(filter_spec.as_ptr()),
-        }];
-        unsafe { dialog.SetFileTypes(&filters) }.context("设置文件类型过滤失败")?;
+    // 坑 2：`SetFileTypes` 接收的是**数组指针**且不复制内容，所以这些宽字符串
+    // 必须活到调用结束，提前 drop 会变成悬垂指针。`names` / `specs` 两个 Vec
+    // 就是用来保活的，它们和 `types` 一起活到函数末尾。
+    if !filters.is_empty() {
+        let names: Vec<Vec<u16>> = filters.iter().map(|(name, _)| to_wide(name)).collect();
+        let specs: Vec<Vec<u16>> = filters.iter().map(|(_, spec)| to_wide(spec)).collect();
+        let types: Vec<COMDLG_FILTERSPEC> = names
+            .iter()
+            .zip(specs.iter())
+            .map(|(name, spec)| COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name.as_ptr()),
+                pszSpec: PCWSTR(spec.as_ptr()),
+            })
+            .collect();
+        unsafe { dialog.SetFileTypes(&types) }.context("设置文件类型过滤失败")?;
     }
 
     // 在原有选项上追加，不要直接覆盖——默认选项里有些是 shell 需要的。
@@ -128,8 +135,7 @@ fn build_open_dialog(
 fn pick_file_inner(title_text: &str, name: &str, spec: &str) -> Result<Option<PathBuf>> {
     let dialog = build_open_dialog(
         title_text,
-        name,
-        spec,
+        &[(name, spec)],
         windows::Win32::UI::Shell::FILEOPENDIALOGOPTIONS(0),
     )?;
     if !show_dialog(&dialog)? {
@@ -143,8 +149,8 @@ fn pick_file_inner(title_text: &str, name: &str, spec: &str) -> Result<Option<Pa
 ///
 /// 与单选的差别只有两个：多给一个 `FOS_ALLOWMULTISELECT`，以及结果要用
 /// `GetResults`（`IShellItemArray`）拿，`GetResult` 在多选下只会给第一项。
-fn pick_files_inner(title_text: &str, name: &str, spec: &str) -> Result<Vec<PathBuf>> {
-    let dialog = build_open_dialog(title_text, name, spec, FOS_ALLOWMULTISELECT)?;
+fn pick_files_inner(title_text: &str, filters: &[(&str, &str)]) -> Result<Vec<PathBuf>> {
+    let dialog = build_open_dialog(title_text, filters, FOS_ALLOWMULTISELECT)?;
     if !show_dialog(&dialog)? {
         return Ok(Vec::new());
     }
@@ -161,7 +167,7 @@ fn pick_files_inner(title_text: &str, name: &str, spec: &str) -> Result<Vec<Path
 
 /// 选文件夹的对话框：同一个 `IFileOpenDialog`，多给一个 `FOS_PICKFOLDERS`。
 fn pick_folder_inner(title_text: &str) -> Result<Option<PathBuf>> {
-    let dialog = build_open_dialog(title_text, "", "", FOS_PICKFOLDERS)?;
+    let dialog = build_open_dialog(title_text, &[], FOS_PICKFOLDERS)?;
     if !show_dialog(&dialog)? {
         return Ok(None);
     }

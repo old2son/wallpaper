@@ -38,17 +38,18 @@
 //! 所以命令走 `mpsc` 队列，消息只负责把宿主线程从 `GetMessage` 里叫醒。
 //! 详见 [`crate::wallpaper::command`]。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use crate::platform::windows::image_view::ImageView;
 use crate::platform::windows::mount::MountReport;
-use crate::platform::windows::window::{self, HostInfo, HostWindow, WindowConfig};
+use crate::platform::windows::window::{self, HostInfo, HostWindow, WindowConfig, WindowContent};
 use crate::wallpaper::command::PlayerCommand;
-use crate::wallpaper::model::{VideoSource, WallpaperFit};
+use crate::wallpaper::model::{classify, VideoSource, WallpaperFit, WallpaperKind};
 use crate::wallpaper::player::{MpvProcessPlayer, Player, PlayerOptions};
 
 /// 等待宿主线程报告窗口就绪的上限。
@@ -113,16 +114,14 @@ impl WallpaperHost {
 
         // 镜像状态的初值：界面一打开就要显示对，所以从这里带出去，
         // 而不是等第一条命令回来才填。
-        let initial_volume = config
-            .video
-            .as_ref()
+        let initial_video = match &config.content {
+            Some(WindowContent::Video(video)) => Some(video),
+            _ => None,
+        };
+        let initial_volume = initial_video
             .map(|video| video.volume.min(100))
             .unwrap_or(100);
-        let initial_muted = config
-            .video
-            .as_ref()
-            .map(|video| video.muted)
-            .unwrap_or(true);
+        let initial_muted = initial_video.map(|video| video.muted).unwrap_or(true);
 
         let thread = thread::Builder::new()
             .name("wallpaper-host".to_string())
@@ -163,35 +162,26 @@ impl WallpaperHost {
                 // 尺寸初始化、再被 SetParent 改成子窗口"导致的画面尺寸错乱。
                 let options = build_player_options(&config, host.hwnd_raw(), fit);
 
-                let (mut player, video_report) = match &config.video {
-                    Some(video) => {
-                        let source = VideoSource::from_path(video.path.clone());
-                        match MpvProcessPlayer::spawn(source, options.clone()) {
-                            Ok(started) => {
-                                let report = VideoReport {
-                                    file: video.path.clone(),
-                                    mpv_pid: started.pid(),
-                                    log_path: started.log_path().to_path_buf(),
-                                };
-                                (Some(started), Some(report))
-                            }
-                            Err(err) => {
-                                // 播放器起不来等于这块区域永远是棋盘格，
-                                // 对外表现为"壁纸没生效"，必须明确报错。
-                                let _ = ready_tx.send(Err(format!("启动视频播放失败：{err:#}")));
-                                host.destroy();
-                                return Err(err);
-                            }
+                // 渲染器：图片走我们自己的 Direct2D，视频/动图交给 mpv。
+                // 两者只能活一个（都往同一个窗口呈现），见 `Renderers`。
+                let mut renderers =
+                    match Renderers::start(config.content.as_ref(), host.hwnd_raw(), fit, &options)
+                    {
+                        Ok(renderers) => renderers,
+                        Err(err) => {
+                            // 起不来等于这块区域永远是棋盘格，对外表现为
+                            // "壁纸没生效"，必须明确报错，不能假装成功。
+                            let _ = ready_tx.send(Err(format!("启动壁纸渲染失败：{err:#}")));
+                            host.destroy();
+                            return Err(err);
                         }
-                    }
-                    None => (None, None),
-                };
+                    };
 
                 let info = host.info();
                 let _ = ready_tx.send(Ok(HostReady {
                     info,
                     mount,
-                    video: video_report,
+                    video: renderers.video.clone(),
                 }));
 
                 // 装命令处理器：播放器被 move 进这个闭包，从此它的生命周期
@@ -200,12 +190,8 @@ impl WallpaperHost {
                 //
                 // WM_CLOSE 里还会显式清一次（见 window::wnd_proc），那是为了
                 // 让 mpv 在**窗口销毁之前**就退出，顺序更安全。
-                let _guard = window::set_command_handler({
-                    let hwnd = info.hwnd;
-                    let mut player = player.take();
-                    move || {
-                        apply_commands(&command_rx, &mut player, &options, hwnd);
-                    }
+                let _guard = window::set_command_handler(move || {
+                    apply_commands(&command_rx, &mut renderers);
                 });
 
                 // 阻塞在这里，直到窗口被销毁（WM_QUIT）。
@@ -281,7 +267,7 @@ impl WallpaperHost {
             PlayerCommand::SetMuted(value) => self.muted = *value,
             PlayerCommand::SetFit(value) => self.fit = *value,
             // 换片后是新的一段播放，暂停状态回到播放中。
-            PlayerCommand::Load(_) => self.paused = false,
+            PlayerCommand::Load { .. } => self.paused = false,
         }
 
         let sent = self
@@ -370,93 +356,457 @@ impl Drop for WallpaperHost {
 fn build_player_options(config: &WindowConfig, hwnd: isize, fit: WallpaperFit) -> PlayerOptions {
     let mut options = PlayerOptions::new(hwnd);
     options.fit = fit;
-    if let Some(video) = &config.video {
+    if let Some(WindowContent::Video(video)) = &config.content {
         options.volume = video.volume.min(100);
         options.muted = video.muted;
     }
     options
 }
 
-/// 把队列里的命令全部应用到播放器上。
+/// 窗口里正在跑的渲染器。
 ///
-/// 在宿主线程执行（由 `WM_APP_COMMAND` 触发），所以可以直接碰播放器。
+/// 同一个窗口同一时刻只能有一个渲染器在输出：mpv 用 `--wid` 直接往这个窗口
+/// 呈现，我们的 Direct2D 交换链也是往同一个窗口呈现，两边同时活着会互相打架
+/// （表现为花屏或者干脆什么都不显示）。所以换类型时必须先拆掉旧的——
+/// `player = None` 会发 `quit` 并等 mpv 真的退出，那之后窗口才算腾出来。
+/// 截一张当前帧最多等多久。
+///
+/// 4K PNG 编码 + 落盘在慢盘上也能在几百毫秒内完成；超过这个值基本意味着
+/// mpv 已经不正常了（没有画面、解码卡住），继续等只会让画面停在定格上。
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// 删临时截图最多试几次、每次隔多久。
+///
+/// 刚解码过的 PNG 会被 WIC 短暂持有，通常 1~2 次就能删掉；
+/// 试满还不行就放手（临时目录本来就是给这种文件用的）。
+const TEMP_DELETE_ATTEMPTS: usize = 5;
+const TEMP_DELETE_RETRY: Duration = Duration::from_millis(30);
+
+/// 截新视频首帧最多试几次（每次推一帧再截）。
+const SNAPSHOT_ATTEMPTS: usize = 3;
+
+/// 推完一帧之后等它被画面输出线程真正画出来的时间。
+///
+/// 一帧 30fps 是 33ms，留一倍余量；再长就只是白白拖着定格画面。
+const FRAME_STEP_SETTLE: Duration = Duration::from_millis(80);
+
+/// `loadfile replace` 之后等新文件就绪的上限。
+///
+/// 4K 视频打开 + 解出第一帧通常 0.3~1 秒；超过 3 秒还没就绪，说明文件
+/// 有问题（编码不支持 / 路径失效），不如直接切过去让用户看到真实结果。
+const LOAD_TIMEOUT: Duration = Duration::from_millis(3000);
+
+struct Renderers {
+    /// 视频 / 动图：mpv 子进程。
+    player: Option<MpvProcessPlayer>,
+    /// 静态图片：我们自己的 Direct2D 渲染器。
+    image: Option<ImageView>,
+    /// 视频启动结果，只给界面显示 mpv pid 和日志路径。
+    video: Option<VideoReport>,
+    /// 当前契合度。换渲染器时用它初始化新渲染器，免得新窗口用默认值。
+    fit: WallpaperFit,
+    /// 本次换图的溶解时长，由命令带进来，`load` 时读取。
+    fade: Option<Duration>,
+    /// 宿主窗口句柄：重建 mpv 或新建图片渲染器都要它。
+    hwnd: isize,
+    /// 播放参数（音量的初值等）：mpv 重启时按它下发。
+    options: PlayerOptions,
+}
+
+impl Renderers {
+    /// 按窗口配置起第一个渲染器。
+    ///
+    /// 返回时画面**已经在屏幕上**：图片是同步 `Present` 过的，视频是 mpv
+    /// 已经起来的。所以主线程可以立刻认为"壁纸已生效"。
+    fn start(
+        content: Option<&WindowContent>,
+        hwnd: isize,
+        fit: WallpaperFit,
+        options: &PlayerOptions,
+    ) -> Result<Self> {
+        let mut renderers = Self {
+            player: None,
+            image: None,
+            video: None,
+            fit,
+            fade: None,
+            hwnd,
+            options: options.clone(),
+        };
+
+        match content {
+            Some(WindowContent::Image(path)) => {
+                renderers.image = Some(ImageView::new(hwnd, path, fit)?);
+            }
+            Some(WindowContent::Video(video)) => {
+                let source = VideoSource::from_path(video.path.clone());
+                let started =
+                    MpvProcessPlayer::spawn(source, options.clone()).context("启动视频播放失败")?;
+                renderers.video = Some(VideoReport {
+                    file: video.path.clone(),
+                    mpv_pid: started.pid(),
+                    log_path: started.log_path().to_path_buf(),
+                });
+                renderers.player = Some(started);
+            }
+            None => {}
+        }
+
+        Ok(renderers)
+    }
+
+    /// 换一张壁纸。
+    ///
+    /// `fade` 有值就走定格溶解（见 [`Self::dissolve`]），没有就直接切。
+    /// 溶解中途任何一步失败都退回直切：宁可少一段过渡，也不能停在
+    /// "旧画面定格不动"这种卡死状态上。
+    fn load(&mut self, path: &Path) -> Result<()> {
+        let Some(kind) = classify(path) else {
+            bail!("不支持的壁纸格式：{}", path.display());
+        };
+
+        match self.fade {
+            None => self.cut(path, kind),
+            Some(duration) => match self.dissolve(path, kind, duration) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    log::warn!("过渡没做成，改为直接切换：{err:#}");
+                    // 直切也要先把可能残留的图片层收掉，否则它会一直盖着 mpv。
+                    self.image = None;
+                    // `dissolve` 里为了让新视频停在首帧，已经把 mpv 暂停了；
+                    // 走到这里说明过渡中断，必须把暂停解除，否则画面就定住了。
+                    if let Some(player) = self.player.as_mut() {
+                        let _ = player.set_paused(false);
+                    }
+                    self.cut(path, kind)
+                }
+            },
+        }
+    }
+
+    fn cut(&mut self, path: &Path, kind: WallpaperKind) -> Result<()> {
+        match kind {
+            WallpaperKind::Image => self.load_image(path),
+            WallpaperKind::Video => self.load_video(path),
+        }
+    }
+
+    /// 定格交叉溶解：把旧画面定格成一张图，新内容淡化进来。
+    ///
+    /// # 为什么视频只能这么做
+    ///
+    /// mpv 的画面在**它自己的进程**里，通过 `--wid` 直接呈现到宿主窗口上，
+    /// 我们拿不到那些像素，也就没有第二层可以混合。唯一能拿到旧画面的途径是
+    /// 让它自己截一张（[`MpvProcessPlayer::snapshot`]）。新内容同理：视频先以暂停态
+    /// 载入并截下首帧，两张图在我们的图片层里溶解，溶完再把 mpv 放出来继续播。
+    ///
+    /// # 时序
+    ///
+    /// 1. 旧画面顶到我们的图片层（从这一刻起屏幕是**定格**的，mpv 被盖住）；
+    /// 2. 新内容就位（视频：暂停载入 + 截首帧）；
+    /// 3. 两张图溶解；
+    /// 4. 收尾：图片 → mpv 退场、图片层留下；视频 → 图片层撤走、mpv 解除暂停。
+    ///
+    /// 第 4 步的衔接是"同一帧"：图片层最后画的是 mpv 的首帧截图，撤走图片层
+    /// 露出来的正是那一帧，所以看不到跳变。
+    fn dissolve(&mut self, path: &Path, kind: WallpaperKind, duration: Duration) -> Result<()> {
+        // ① 定格旧画面。`still` 是我们临时截出来的旧视频帧，用完要删。
+        let still = self.freeze()?;
+
+        // ② 目标画面。视频要先起来（暂停态）再截首帧。
+        let target = match kind {
+            WallpaperKind::Image => path.to_path_buf(),
+            WallpaperKind::Video => match self.prepare_video(path, still.as_deref()) {
+                Ok(target) => target,
+                Err(err) => {
+                    // 失败要顺手把旧画面的截图删掉：调用方随后会退回直切，
+                    // 图片层也会被撤掉，这份临时文件再没人用得到。
+                    remove_temp(still.as_deref());
+                    return Err(err);
+                }
+            },
+        };
+
+        // ③ 溶解。图片层此刻一定在（`freeze` 保证），直接画。
+        let result = match self.image.as_mut() {
+            Some(view) => view.show(&target, Some(duration)),
+            None => Err(anyhow::anyhow!("图片层还没就绪，跳过过渡")),
+        };
+
+        if let Err(err) = result {
+            remove_temp(still.as_deref());
+            remove_temp(Some(&target));
+            return Err(err);
+        }
+
+        // ④ 收尾。
+        match kind {
+            WallpaperKind::Image => {
+                // mpv 已经没有画面价值了（被我们的层完全盖住），让它体面退出：
+                // 它的 Drop 会等进程真的结束，放在溶解**之后**就不会被看见。
+                if self.player.take().is_some() {
+                    log::info!("溶解完成：mpv 已退出，图片层留在屏幕上");
+                }
+                self.video = None;
+            }
+            WallpaperKind::Video => {
+                // 先撤图片层（露出 mpv 定格的首帧），再解除暂停——
+                // 顺序反了会有一帧"两个画面"的闪烁。
+                self.image = None;
+                if let Some(player) = self.player.as_mut() {
+                    player.set_paused(false)?;
+                }
+            }
+        }
+
+        // 截图文件只是给解码器读一次，读进显存之后就没用了。删在收尾之后：
+        // 这里的重试（见 [`remove_temp`]）可能要等文件句柄释放，
+        // 不能让它挡住"解除暂停"那一帧。
+        remove_temp(still.as_deref());
+        remove_temp(Some(&target));
+        Ok(())
+    }
+
+    /// 让当前画面变成我们图片层上的一张静态图，返回需要清理的截图文件。
+    ///
+    /// - 当前是图片：它本来就在我们的层上，重画一帧即可，无需截图。
+    /// - 当前是视频：截当前帧，用它建图片层（层一出现就把 mpv 盖住了）。
+    fn freeze(&mut self) -> Result<Option<std::path::PathBuf>> {
+        if let Some(view) = self.image.as_mut() {
+            view.present_current()?;
+            return Ok(None);
+        }
+
+        let Some(player) = self.player.as_mut() else {
+            // 还没有任何画面（刚启动就切）：没有旧内容可定格，
+            // 新内容自己淡入没有意义，交给调用方降级成直切。
+            bail!("当前没有可定格的画面");
+        };
+
+        let still = player
+            .snapshot(&std::env::temp_dir(), SNAPSHOT_TIMEOUT)?
+            .context("截不到旧视频的当前帧")?;
+        self.image = Some(ImageView::new(self.hwnd, &still, self.fit)?);
+        Ok(Some(still))
+    }
+
+    /// 让视频以**暂停态**停在新文件的首帧上，返回那一帧的截图路径。
+    ///
+    /// `still_old` 是旧画面的截图，用来判断"这次截到的到底是不是新画面"：
+    /// 暂停态下 mpv 不会主动推进画面，`loadfile replace` 之后它常常还停在
+    /// 上一个文件的最后一帧上，直接截图会拿到旧内容（表现为溶解两帧一模一样，
+    /// 溶完突然跳到新视频）。所以这里推一帧、截图、和旧截图比字节，不像就重来。
+    fn prepare_video(
+        &mut self,
+        path: &Path,
+        still_old: Option<&Path>,
+    ) -> Result<std::path::PathBuf> {
+        let source = VideoSource::from_path(path.to_path_buf());
+
+        match self.player.as_mut() {
+            Some(player) => {
+                // 先暂停再换文件：不暂停的话新文件会立刻开始播，
+                // 而我们这边还在截首帧，音频会先响起来。
+                player.set_paused(true)?;
+                player.load(&source)?;
+                player.wait_loaded(path, LOAD_TIMEOUT)?;
+                if let Some(report) = self.video.as_mut() {
+                    report.file = path.to_path_buf();
+                }
+            }
+            None => {
+                // 图片 → 视频：这一路要新起 mpv，且必须一开始就暂停，
+                // 否则会有一小段声音抢在溶解前面。
+                let mut options = self.options.clone();
+                options.wid = self.hwnd;
+                options.paused = true;
+                let started =
+                    MpvProcessPlayer::spawn(source, options).context("切换视频时启动播放器失败")?;
+                self.video = Some(VideoReport {
+                    file: path.to_path_buf(),
+                    mpv_pid: started.pid(),
+                    log_path: started.log_path().to_path_buf(),
+                });
+                self.player = Some(started);
+                self.player
+                    .as_mut()
+                    .expect("刚放进去的播放器")
+                    .wait_loaded(path, LOAD_TIMEOUT)?;
+            }
+        }
+
+        let dir = std::env::temp_dir();
+        let player = self.player.as_mut().context("播放器没起来")?;
+        for attempt in 1..=SNAPSHOT_ATTEMPTS {
+            let _ = player.frame_step();
+            std::thread::sleep(FRAME_STEP_SETTLE);
+            let still = player
+                .snapshot(&dir, SNAPSHOT_TIMEOUT)?
+                .context("截不到新视频的首帧")?;
+            if !same_bytes(still_old, Some(still.as_path())) {
+                return Ok(still);
+            }
+            // 和旧画面一模一样 = 截到的还是旧文件那一帧。
+            if attempt == SNAPSHOT_ATTEMPTS {
+                // 最后一轮：素材可能就是两段完全一样的内容，这张就是答案。
+                return Ok(still);
+            }
+            // 中间那些是废图，删掉再推一帧重试，否则每换一次片都会在
+            // 临时目录里留下几张没用的 PNG。
+            remove_temp(Some(still.as_path()));
+        }
+        unreachable!("循环里每一轮要么返回要么继续，最后一轮一定返回")
+    }
+
+    fn load_image(&mut self, path: &Path) -> Result<()> {
+        // mpv 还在的话先让它退出：这个窗口要交给 D2D 交换链。
+        if self.player.take().is_some() {
+            log::info!("从视频切到图片：mpv 已退出，窗口交给图片渲染器");
+            self.video = None;
+        }
+
+        match self.image.as_mut() {
+            Some(view) => view.show(path, self.fade),
+            // 第一次换成图片：建渲染器。这一张不淡——没有"上一张"可以溶解。
+            None => {
+                self.image = Some(ImageView::new(self.hwnd, path, self.fit)?);
+                Ok(())
+            }
+        }
+    }
+
+    fn load_video(&mut self, path: &Path) -> Result<()> {
+        // 图片渲染器必须先放开窗口：两边都往同一个 HWND 呈现会打架。
+        if self.image.take().is_some() {
+            log::info!("从图片切到视频：图片渲染器已释放，窗口交给 mpv");
+        }
+
+        let source = VideoSource::from_path(path.to_path_buf());
+
+        // 先试 `loadfile replace`：复用同一个 mpv 进程和已经建好的呈现上下文，
+        // 切换几乎没有黑屏，也不用重新挂载。
+        if let Some(current) = self.player.as_mut() {
+            match current.load(&source) {
+                Ok(()) => {
+                    log::info!("已切换到 {}", source.display_name);
+                    if let Some(report) = self.video.as_mut() {
+                        report.file = path.to_path_buf();
+                    }
+                    return Ok(());
+                }
+                Err(err) => log::warn!("loadfile 切换失败，改为重启播放器：{err:#}"),
+            }
+        }
+
+        // 重建之前先把旧的丢掉：它会发 quit 并关掉 Job Object，
+        // 保证同一时刻只有一个 mpv 在渲染这个窗口。
+        self.player = None;
+
+        let mut rebuilt = self.options.clone();
+        rebuilt.wid = self.hwnd;
+        let started =
+            MpvProcessPlayer::spawn(source, rebuilt).context("切换视频时启动播放器失败")?;
+        log::info!("播放器已重启（pid {}）", started.pid());
+        self.video = Some(VideoReport {
+            file: path.to_path_buf(),
+            mpv_pid: started.pid(),
+            log_path: started.log_path().to_path_buf(),
+        });
+        self.player = Some(started);
+        Ok(())
+    }
+
+    fn set_fit(&mut self, fit: WallpaperFit) -> Result<()> {
+        self.fit = fit;
+        match (self.image.as_mut(), self.player.as_mut()) {
+            (Some(view), _) => view.set_fit(fit),
+            (None, Some(player)) => player.set_fit(fit),
+            (None, None) => Ok(()),
+        }
+    }
+}
+
+/// 删掉一张临时截图（只在它确实位于临时目录时才动手）。
+///
+/// 目标画面如果是**磁盘上的图片**，路径当然不在临时目录里，这个判断就是
+/// 防手滑的保险：任何时候都不该因为"过渡结束"去删用户的壁纸文件。
+fn remove_temp(file: Option<&Path>) {
+    if let Some(file) = file {
+        if file.starts_with(std::env::temp_dir()) {
+            // 刚被 WIC 解码过的 PNG，文件句柄可能还没释放（D2D 的位图会
+            // 短暂持有 WIC 源），这时删会报"另一个程序正在使用此文件"。
+            // 多试几次即可——都是在临时目录里，删不掉也不影响用户。
+            for attempt in 0..TEMP_DELETE_ATTEMPTS {
+                if std::fs::remove_file(file).is_ok() {
+                    return;
+                }
+                if attempt + 1 < TEMP_DELETE_ATTEMPTS {
+                    std::thread::sleep(TEMP_DELETE_RETRY);
+                }
+            }
+            log::debug!("临时截图暂时删不掉，留给系统清理：{}", file.display());
+        }
+    }
+}
+
+/// 两个文件内容是否逐字节相同（任一缺失就当作不同）。
+///
+/// 用途只有一处：判断"新截的这一帧"是不是还在重复旧画面。图片解码后做比较
+/// 要绕一大圈，直接比文件最省事——同一帧的 PNG 编码结果也是确定的。
+fn same_bytes(left: Option<&Path>, right: Option<&Path>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => match (std::fs::read(left), std::fs::read(right)) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// 把队列里的命令全部应用到当前渲染器上。
+///
+/// 在宿主线程执行（由 `WM_APP_COMMAND` 触发），所以可以直接碰渲染器。
 /// 单条命令失败只记日志、不中断后续命令——用户连着点几下音量，
 /// 不该因为中间一条失败就全部丢掉。
-fn apply_commands(
-    rx: &mpsc::Receiver<PlayerCommand>,
-    player: &mut Option<MpvProcessPlayer>,
-    options: &PlayerOptions,
-    hwnd: isize,
-) {
+fn apply_commands(rx: &mpsc::Receiver<PlayerCommand>, renderers: &mut Renderers) {
     while let Ok(command) = rx.try_recv() {
         log::info!("收到播放命令：{}", command.label());
         match command {
-            PlayerCommand::SetPaused(paused) => match player.as_mut() {
+            PlayerCommand::SetPaused(paused) => match renderers.player.as_mut() {
                 Some(player) => {
                     if let Err(err) = player.set_paused(paused) {
                         log::warn!("暂停命令未生效：{err:#}");
                     }
                 }
-                None => log::warn!("当前没有播放器，忽略暂停命令"),
+                // 图片是静止画面，没有"暂停"这回事。静默忽略，
+                // 界面上那个按钮对图片壁纸本来就不该出现。
+                None => log::debug!("当前是静态图片，忽略暂停命令"),
             },
-            PlayerCommand::SetVolume(volume) => match player.as_mut() {
+            PlayerCommand::SetVolume(volume) => match renderers.player.as_mut() {
                 Some(player) => {
                     if let Err(err) = player.set_volume(volume) {
                         log::warn!("音量命令未生效：{err:#}");
                     }
                 }
-                None => log::warn!("当前没有播放器，忽略音量命令"),
+                None => log::debug!("当前是静态图片，忽略音量命令"),
             },
-            PlayerCommand::SetMuted(muted) => match player.as_mut() {
+            PlayerCommand::SetMuted(muted) => match renderers.player.as_mut() {
                 Some(player) => {
                     if let Err(err) = player.set_muted(muted) {
                         log::warn!("静音命令未生效：{err:#}");
                     }
                 }
-                None => log::warn!("当前没有播放器，忽略静音命令"),
+                None => log::debug!("当前是静态图片，忽略静音命令"),
             },
-            PlayerCommand::SetFit(fit) => match player.as_mut() {
-                Some(player) => {
-                    if let Err(err) = player.set_fit(fit) {
-                        log::warn!("契合度未生效：{err:#}");
-                    }
+            PlayerCommand::SetFit(fit) => {
+                if let Err(err) = renderers.set_fit(fit) {
+                    log::warn!("契合度未生效：{err:#}");
                 }
-                // 没有播放器时不用记：下次 `start`/重建会按最新配置下发。
-                None => log::warn!("当前没有播放器，忽略契合度命令"),
-            },
-            PlayerCommand::Load(path) => {
-                let source = VideoSource::from_path(path);
-
-                // 先试 `loadfile replace`：复用同一个 mpv 进程和已经建好的
-                // d3d11 呈现上下文，切换几乎没有黑屏，也不用重新挂载。
-                if let Some(current) = player.as_mut() {
-                    match current.load(&source) {
-                        Ok(()) => {
-                            log::info!("已切换到 {}", source.display_name);
-                            continue;
-                        }
-                        Err(err) => {
-                            // 少数情况下（上一个文件把解码器搞崩了）loadfile 会失败，
-                            // 这时退回"杀掉重建"，慢但可靠。
-                            log::warn!("loadfile 切换失败，改为重启播放器：{err:#}");
-                        }
-                    }
-                }
-
-                // 重建之前先把旧的丢掉：它会发 quit 并关掉 Job Object，
-                // 保证同一时刻只有一个 mpv 在渲染这个窗口。
-                *player = None;
-
-                let mut rebuilt = options.clone();
-                rebuilt.wid = hwnd;
-                match MpvProcessPlayer::spawn(source.clone(), rebuilt) {
-                    Ok(started) => {
-                        log::info!("播放器已重启（pid {}）", started.pid());
-                        *player = Some(started);
-                    }
-                    Err(err) => {
-                        log::error!("切换视频失败，壁纸将暂时显示为空白：{err:#}");
-                    }
+            }
+            PlayerCommand::Load { path, fade } => {
+                renderers.fade = fade;
+                if let Err(err) = renderers.load(&path) {
+                    log::warn!("切换壁纸失败，画面保持原样：{err:#}");
                 }
             }
         }

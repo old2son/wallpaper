@@ -6,7 +6,8 @@
 //! - [`dialog`]：系统原生文件选择对话框（`IFileOpenDialog`）。
 //! - [`desktop`]：探测 Progman / WorkerW / SHELLDLL_DefView 的真实层级（**只读**）。
 //! - [`mount`]：把宿主窗口挂进桌面层（会改动桌面层级，**唯一的高风险模块**）。
-//! - [`fade`]：轮播过渡层（顶层分层窗口做黑场淡入淡出）。
+//! - [`image_view`]：静态图片渲染器（自己的 DXGI swapchain + Direct2D，
+//!   在壁纸层里做交叉溶解——不碰图标，也不需要盖一层顶层遮罩）。
 //! - [`capture`]：屏幕截图（纯 GDI），用于拿"画面上到底有什么"的客观证据。
 //! - [`d3d_probe`]：D3D11 呈现探针，验证 GPU 呈现能否出现在桌面层。
 //! - [`window`]：壁纸宿主窗口的创建、棋盘格绘制与消息循环。
@@ -29,7 +30,7 @@ pub mod desktop;
 pub mod desktop_wallpaper;
 pub mod dialog;
 pub mod dpi;
-pub mod fade;
+pub mod image_view;
 pub mod job;
 pub mod mount;
 pub mod single_instance;

@@ -126,6 +126,8 @@ pub struct MpvProcessPlayer {
     /// 当前契合度。换片后要重新下发一次——`loadfile` 之后 mpv 会按新文件的
     /// 尺寸重算视口，少数版本上 `panscan` 会被重置。
     fit: WallpaperFit,
+    /// 截图序号：同一进程内每截一张 +1，用来生成互不覆盖的临时文件名。
+    snapshots: u32,
     /// 绑着 mpv 的作业对象。
     ///
     /// 只要本进程还活着，这个句柄就活着；本进程无论怎么死（包括被
@@ -220,6 +222,7 @@ impl MpvProcessPlayer {
             volume: options.volume.min(100),
             muted: options.muted,
             fit: options.fit,
+            snapshots: 0,
             _job: job,
         };
 
@@ -284,6 +287,108 @@ impl MpvProcessPlayer {
         self.ipc()?
             .request(vec![json!("get_property"), json!(name)])
             .with_context(|| format!("查询 mpv 属性 `{name}` 失败"))
+    }
+
+    /// 把**当前正在显示的那一帧**写成一张 PNG，返回文件路径。
+    ///
+    /// 视频换片时用它给旧画面留影：mpv 的画面在我们进程之外，我们看不到那些
+    /// 像素，唯一能拿到的途径就是让它自己截一张。截出来的是视频原始帧
+    /// （`video` 标志，不带字幕/OSD），所以后续缩放由 D2D 按契合度做。
+    ///
+    /// 截图是**异步**的：mpv 把活儿丢给视频输出线程，命令立刻返回 success，
+    /// 文件要等下一帧渲染完才出现，所以这里轮询到文件写完为止（最多 `timeout`）。
+    /// 超时不算错误值，只是返回 `None` —— 调用方按"没有旧画面"降级处理。
+    pub fn snapshot(&mut self, dir: &Path, timeout: Duration) -> Result<Option<PathBuf>> {
+        // 文件名带自增序号：同一次换片里要截两张（旧帧 + 新帧），
+        // 用 pid 当唯一名会让第二张覆盖第一张，字节比较之类的判断全失效。
+        self.snapshots += 1;
+        let dest = dir.join(format!(
+            "test-wallpaper-frame-{}-{}.png",
+            self.child.id(),
+            self.snapshots
+        ));
+        let _ = std::fs::remove_file(&dest);
+
+        // `video` = 只要视频画面，不含字幕和 OSD。暂停时也照样能取到
+        // 视频链路上的最后一帧，不依赖窗口重绘。
+        let flags = "video";
+        let deadline = Instant::now() + timeout;
+        // 刚 `loadfile` 完的瞬间 mpv 可能还没有可用帧，这时它会**拒绝**这条命令
+        // （"error running command"）。所以这里重试，而不是一次失败就放弃。
+        let mut requested = false;
+        loop {
+            if !requested {
+                match self.ipc()?.send(vec![
+                    json!("screenshot-to-file"),
+                    json!(dest.to_string_lossy()),
+                    json!(flags),
+                ]) {
+                    Ok(()) => requested = true,
+                    Err(err) => {
+                        if Instant::now() >= deadline {
+                            return Err(err).context("请求 mpv 截取当前帧失败");
+                        }
+                        std::thread::sleep(Duration::from_millis(30));
+                        continue;
+                    }
+                }
+            }
+
+            // 文件出现且大小稳定 = 写完了。PNG 有尾部 IEND，但检查末尾字节
+            // 需要一直读文件，这里用"大小连续两次相同"更省事也更通用。
+            if let Ok(first) = std::fs::metadata(&dest) {
+                let len = first.len();
+                if len > 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    if std::fs::metadata(&dest).is_ok_and(|m| m.len() == len) {
+                        return Ok(Some(dest));
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 前进一帧（保持暂停）。
+    ///
+    /// 暂停态下 mpv 不会主动推进画面：`loadfile replace` 之后它很可能还留着
+    /// **上一个文件**的最后一帧。想拿到新文件的首帧，就得显式推一帧出去。
+    pub fn frame_step(&mut self) -> Result<()> {
+        self.ipc()?
+            .send(vec![json!("frame-step")])
+            .context("让 mpv 前进一帧失败")
+    }
+
+    /// 等到 `path` 真的成为"当前文件"。
+    ///
+    /// `loadfile replace` 是异步的：命令返回成功只说明收到了，切换文件、解复用、
+    /// 解出第一帧都要再等一会儿。这段时间里 `screenshot` 拿到的还是**上一个**
+    /// 文件的画面——如果不等，定格溶解的第二张就会莫名其妙是旧视频。
+    pub fn wait_loaded(&mut self, path: &Path, timeout: Duration) -> Result<()> {
+        // mpv 的 `path` 返回的是它自己解析过的路径：我们发过去的是相对路径
+        // （`.verify/vb.mp4`），它回的是绝对路径，字符串直接比对永远不相等。
+        // 所以两边都先规范化再比，规范化失败的退化成"原样比"。
+        let target = std::fs::canonicalize(path).ok();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(Value::String(current)) = self.query_property("path") {
+                let current = PathBuf::from(current);
+                let same = match (&target, std::fs::canonicalize(&current).ok()) {
+                    (Some(left), Some(right)) => *left == right,
+                    _ => current == path,
+                };
+                if same {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                bail!("mpv 在 {timeout:?} 内没有切到 {}", path.display());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// mpv 的进程号，用于在任务管理器里定位这个实例。

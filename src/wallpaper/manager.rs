@@ -23,6 +23,7 @@
 //! 和视频壁纸的行为一致。这是刻意的取舍，不是漏洞。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
@@ -32,7 +33,7 @@ use super::model::{classify, is_supported_video, PlaybackState, WallpaperFit, Wa
 use super::slideshow::Slideshow;
 use crate::platform::windows::dialog;
 use crate::platform::windows::mount::MountOptions;
-use crate::platform::windows::window::{VideoConfig, WindowConfig, WindowMode};
+use crate::platform::windows::window::{VideoConfig, WindowConfig, WindowContent, WindowMode};
 use crate::storage::Config;
 
 /// 壁纸管理器。
@@ -216,7 +217,13 @@ impl WallpaperManager {
     /// 区别只在记录里算图片还是算视频（界面按它显示"图片壁纸 / 视频壁纸"）。
     ///
     /// 返回值是这次按哪一类处理的，界面据此写提示文案。
-    pub fn apply_wallpaper(&mut self, path: &Path) -> Result<WallpaperKind> {
+    /// `fade` 是交叉溶解的时长：轮播自动换图会传 `Some`，用户手动设壁纸
+    /// 传 `None`——主动操作还等半秒才看到结果，只是迟钝。
+    pub fn apply_wallpaper(
+        &mut self,
+        path: &Path,
+        fade: Option<Duration>,
+    ) -> Result<WallpaperKind> {
         let kind = classify(path).ok_or_else(|| {
             anyhow::anyhow!(
                 "不支持的壁纸格式：{}\n图片：png / jpg / jpeg / bmp / tif / tiff / webp\n\
@@ -228,9 +235,11 @@ impl WallpaperManager {
         match kind {
             WallpaperKind::Image => {
                 let fit = self.config.image_fit;
-                self.apply_image(path, fit)?;
+                self.show(path, fit, WallpaperKind::Image, fade)?;
             }
-            WallpaperKind::Video => self.apply_video(path)?,
+            WallpaperKind::Video => {
+                self.show(path, self.config.image_fit, WallpaperKind::Video, fade)?
+            }
         }
         Ok(kind)
     }
@@ -275,7 +284,8 @@ impl WallpaperManager {
                 path.display()
             );
         }
-        self.show(path, fit, WallpaperKind::Image)
+        // 手动设图 / 恢复配置：不做过渡，立刻生效。
+        self.show(path, fit, WallpaperKind::Image, None)
     }
 
     /// 修改契合度，**立刻**下发给正在显示的壁纸。
@@ -314,7 +324,7 @@ impl WallpaperManager {
                 path.display()
             );
         }
-        self.show(path, self.config.image_fit, WallpaperKind::Video)
+        self.show(path, self.config.image_fit, WallpaperKind::Video, None)
     }
 
     /// 让宿主窗口显示 `path`，并把它记成当前壁纸。
@@ -326,7 +336,13 @@ impl WallpaperManager {
     ///
     /// 图片和视频共用这一条，所以两者互切是"发一条 IPC"，不再有
     /// "先停掉视频、等它优雅退出、再铺图片"那一段。
-    fn show(&mut self, path: &Path, fit: WallpaperFit, kind: WallpaperKind) -> Result<()> {
+    fn show(
+        &mut self,
+        path: &Path,
+        fit: WallpaperFit,
+        kind: WallpaperKind,
+        fade: Option<Duration>,
+    ) -> Result<()> {
         let current = match kind {
             WallpaperKind::Image => self.config.image_path.as_deref(),
             WallpaperKind::Video => self.config.video_path.as_deref(),
@@ -344,15 +360,18 @@ impl WallpaperManager {
                         .context("切换铺法失败")?;
                 }
                 if !same_content {
-                    // 换片不重建窗口：mpv 的 `loadfile replace` 会释放上一段的
-                    // 解码器和显存，也不需要重新挂载，切换几乎没有黑屏。
-                    host.send_command(PlayerCommand::Load(path.to_path_buf()))
-                        .context("切换壁纸失败")?;
+                    // 换片不重建窗口：图片是换纹理（还能顺带溶解），视频是
+                    // mpv 的 `loadfile replace`，两者都不用重新挂载。
+                    host.send_command(PlayerCommand::Load {
+                        path: path.to_path_buf(),
+                        fade,
+                    })
+                    .context("切换壁纸失败")?;
                     log::info!("已请求切换到 {}", path.display());
                 }
             }
         } else {
-            self.start_host(path, fit)?;
+            self.start_host(path, fit, kind)?;
         }
 
         match kind {
@@ -540,17 +559,21 @@ impl WallpaperManager {
     }
 
     /// 建宿主窗口并起播放器。
-    fn start_host(&mut self, path: &Path, fit: WallpaperFit) -> Result<()> {
+    fn start_host(&mut self, path: &Path, fit: WallpaperFit, kind: WallpaperKind) -> Result<()> {
         let window_config = WindowConfig {
             mode: WindowMode::Fullscreen,
             // 壁纸要一直显示，不能像验证窗口那样到点自己关掉。
             auto_close: None,
             // 默认挂载参数：非分层 + DXGI（步骤 2 实测唯一能显示的通道）。
             mount: Some(MountOptions::default()),
-            video: Some(VideoConfig {
-                path: path.to_path_buf(),
-                volume: self.config.volume,
-                muted: self.config.muted,
+            content: Some(match kind {
+                // 图片交给我们自己的 Direct2D 渲染器，视频/动图交给 mpv。
+                WallpaperKind::Image => WindowContent::Image(path.to_path_buf()),
+                WallpaperKind::Video => WindowContent::Video(VideoConfig {
+                    path: path.to_path_buf(),
+                    volume: self.config.volume,
+                    muted: self.config.muted,
+                }),
             }),
             // 正式壁纸绝不能因为一次鼠标点击就关掉。挂载成功后点击本来就落在
             // 图标层上，这条是给"挂载了但样式判定出意外"留的保险。
@@ -867,7 +890,9 @@ mod tests {
         fs::write(&file, b"not a wallpaper").expect("写入临时文件");
 
         let mut manager = WallpaperManager::new(Config::default(), Some(dir.join("config.json")));
-        let err = manager.apply_wallpaper(&file).expect_err("txt 不是壁纸");
+        let err = manager
+            .apply_wallpaper(&file, None)
+            .expect_err("txt 不是壁纸");
 
         assert!(err.to_string().contains("不支持"), "实际错误：{err}");
         assert_eq!(manager.config().image_path, None);

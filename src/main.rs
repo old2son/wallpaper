@@ -18,10 +18,12 @@ use anyhow::{bail, Context, Result};
 use test_wallpaper::platform::windows::app_icon::IconImage;
 use test_wallpaper::platform::windows::mount::{self, MountOptions, MountReport, MountStrategy};
 use test_wallpaper::platform::windows::tray::{self, Tray, TrayCommand, TrayState};
-use test_wallpaper::platform::windows::window::{self, VideoConfig, WindowConfig, WindowMode};
+use test_wallpaper::platform::windows::window::{
+    self, VideoConfig, WindowConfig, WindowContent, WindowMode,
+};
 use test_wallpaper::platform::windows::{desktop, desktop_wallpaper, dpi, single_instance};
 use test_wallpaper::ui;
-use test_wallpaper::wallpaper::model::{display_name, WallpaperFit, WallpaperKind};
+use test_wallpaper::wallpaper::model::{classify, display_name, WallpaperFit, WallpaperKind};
 use test_wallpaper::wallpaper::{Service, WallpaperHost};
 
 /// `host` 子命令默认的存活时长。
@@ -93,29 +95,128 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Some("fade-demo") => {
-            // 诊断：单独跑一次过渡，中途停在全黑。
+        Some("image-demo") => {
+            // 诊断：在**真实桌面层**里跑一次图片显示 + 交叉溶解。
             //
-            // 存在的理由：过渡层是否真的盖住了桌面，只有"抓一张屏"能证明。
-            // 走轮播去验证要改配置、等几秒、还要抢管理器的锁，一次就得几分钟；
-            // 这里直接调用过渡层的公开接口，两秒内出结果。
+            // 存在理由：这个渲染器有没有真的画进壁纸层、溶解时图标有没有被碰到，
+            // 只有"挂上去 + 抓一张屏"能证明。走界面去验证要配轮播、等计时，
+            // 一次几分钟；这里直接调渲染器的公开接口，几秒出结果。
+            //
+            // 参数：图片A、图片B（可省）、溶解毫秒、保持毫秒。
             desktop::ensure_utf8_console();
-            let half: u64 = args
-                .get(1)
+            let first = args.get(1).context("image-demo 需要至少一张图片的路径")?;
+            let second = args.get(2).filter(|value| !value.ends_with(".exe"));
+            let fade: u64 = args
+                .get(3)
                 .and_then(|value| value.parse().ok())
-                .unwrap_or(500);
+                .unwrap_or(1500);
             let hold: u64 = args
-                .get(2)
+                .get(4)
                 .and_then(|value| value.parse().ok())
-                .unwrap_or(2000);
+                .unwrap_or(3000);
 
-            let cover = test_wallpaper::platform::windows::fade::cover(
-                std::time::Duration::from_millis(half),
+            let mut window =
+                test_wallpaper::platform::windows::window::HostWindow::create(&WindowConfig {
+                    mode: WindowMode::Fullscreen,
+                    auto_close: None,
+                    mount: None,
+                    content: None,
+                    close_on_click: false,
+                })?;
+            window.mount_to_desktop(MountOptions::default())?;
+
+            let mut view = test_wallpaper::platform::windows::image_view::ImageView::new(
+                window.hwnd_raw(),
+                std::path::Path::new(first),
+                WallpaperFit::Fill,
             )?;
-            println!("已淡至全黑（单侧 {half}ms），保持 {hold}ms，可以抓屏了");
-            std::thread::sleep(std::time::Duration::from_millis(hold));
-            cover.reveal();
-            println!("已淡入并销毁遮罩");
+            println!(
+                "第一张已显示在桌面层，1 秒后{}",
+                if second.is_some() {
+                    "开始溶解"
+                } else {
+                    "结束"
+                }
+            );
+            std::thread::sleep(Duration::from_secs(1));
+
+            if let Some(second) = second {
+                view.show(
+                    std::path::Path::new(second),
+                    Some(Duration::from_millis(fade)),
+                )?;
+                println!("已溶解到第二张（{fade}ms），保持 {hold}ms，可以抓屏了");
+            }
+            std::thread::sleep(Duration::from_millis(hold));
+
+            // 先放渲染器再销毁窗口：交换链绑在这个 HWND 上。
+            drop(view);
+            window.destroy();
+            println!("已解挂并销毁窗口");
+            Ok(())
+        }
+        Some("fade-demo") => {
+            // 诊断：走**真实宿主路径**换一次壁纸，验证定格交叉溶解。
+            //
+            // 和 `image-demo` 的分工：那个只验证图片渲染器（自绘 + 溶解）；
+            // 这个验证 `Renderers::dissolve` 这一整套编排——旧视频截帧、
+            // 新视频暂停载入并推首帧、图片层盖住 mpv、溶完再放行播放。
+            //
+            // 两个参数都按扩展名自动判定类型，所以 图→视频 / 视频→图 /
+            // 视频→视频 / 图→图 四种方向用同一条命令就能验。
+            //
+            // 参数：素材A、素材B、溶解毫秒、保持毫秒。
+            desktop::ensure_utf8_console();
+            let first = args.get(1).context("fade-demo 需要素材A的路径")?;
+            let second = args.get(2).context("fade-demo 需要素材B的路径")?;
+            let fade: u64 = args
+                .get(3)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(800);
+            let hold: u64 = args
+                .get(4)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(2500);
+
+            let first_path = std::path::PathBuf::from(first);
+            let content = match classify(&first_path) {
+                Some(WallpaperKind::Image) => WindowContent::Image(first_path),
+                Some(WallpaperKind::Video) => WindowContent::Video(VideoConfig {
+                    path: first_path,
+                    volume: 0,
+                    muted: true,
+                }),
+                None => bail!("素材A 不是支持的壁纸格式：{first}"),
+            };
+
+            let mut host = WallpaperHost::start(
+                WindowConfig {
+                    mode: WindowMode::Fullscreen,
+                    auto_close: None,
+                    mount: Some(MountOptions::default()),
+                    content: Some(content),
+                    close_on_click: false,
+                },
+                WallpaperFit::Fill,
+            )?;
+
+            println!("素材A 已在显示，2 秒后切到素材B（溶解 {fade}ms）");
+            std::thread::sleep(Duration::from_secs(2));
+
+            host.send_command(test_wallpaper::wallpaper::PlayerCommand::Load {
+                path: std::path::PathBuf::from(second),
+                fade: Some(Duration::from_millis(fade)),
+            })?;
+
+            // `send_command` 只是把命令丢给宿主线程就返回，而溶解（截帧 + 等新
+            // 文件就绪 + 淡完那段）是在宿主线程里**阻塞**进行的。这里按"保持 +
+            // 溶解 + 余量"来等，否则会在溶解刚结束、画面刚稳定时就把窗口关掉，
+            // 抓屏只会抓到桌面壁纸，看起来像"切完就没了"。
+            println!("已切到素材B（溶解 {fade}ms + 保持 {hold}ms），可以抓屏了");
+            std::thread::sleep(Duration::from_millis(hold + fade + 2500));
+
+            host.close()?;
+            println!("宿主已关闭");
             Ok(())
         }
         Some("capture") => {
@@ -134,9 +235,11 @@ fn main() -> Result<()> {
             // 屏幕截图永远看不到被盖住的部分，验界面布局必须用这个。
             desktop::ensure_utf8_console();
             let path = args.get(1).map(String::as_str).unwrap_or("ui.bmp");
+            // 可选的第二个参数是窗口标题，默认抓管理界面。
+            let title = args.get(2).map(String::as_str).unwrap_or(UI_WINDOW_TITLE);
             let (width, height) =
                 test_wallpaper::platform::windows::capture::capture_window_to_bmp(
-                    UI_WINDOW_TITLE,
+                    title,
                     std::path::Path::new(path),
                 )?;
             println!("已保存 {path}（{width}x{height}）");
@@ -504,11 +607,18 @@ fn run_host_command(args: &[String]) -> Result<()> {
         // 命令行验证通道用和界面一致的默认：音量 50、静音。
         // 这里不读用户配置——`host` 子命令是排查工具，行为必须可复现，
         // 不能被用户在界面里调过的音量带偏。
-        video: video.map(|path| VideoConfig {
-            path,
-            volume: 50,
-            muted: true,
-        }),
+        // 同一个参数既能给视频也能给图片：按扩展名分派到对应渲染器，
+        // 这样 `host --mount --video 某张图.png` 就能单独验证图片渲染器。
+        content: video.map(
+            |path| match test_wallpaper::wallpaper::model::classify(&path) {
+                Some(WallpaperKind::Image) => WindowContent::Image(path),
+                _ => WindowContent::Video(VideoConfig {
+                    path,
+                    volume: 50,
+                    muted: true,
+                }),
+            },
+        ),
         // `host` 子命令是手工验证通道：让窗口点一下就退出，
         // 用户不会被一个盖住桌面的窗口困住。
         close_on_click: true,
@@ -759,12 +869,16 @@ fn help_text() -> String {
     test-wallpaper probe all      同上，连不可见的辅助窗口一起打印
     test-wallpaper capture a.bmp  抓一张屏（纯 GDI，用于客观核对画面）
     test-wallpaper capture-window ui.bmp  只抓界面窗口（被置顶窗盖住也能抓全）
+    test-wallpaper capture-window x.bmp 标题   同上，按指定标题找窗口
     test-wallpaper ui-close       模拟点界面标题栏的 ×（验证「收进托盘，壁纸继续播」）
     test-wallpaper ui-show        让正在运行的程序把界面显示出来（走托盘 IPC）
     test-wallpaper ui-quit        让正在运行的程序退出（等同于托盘「退出程序」）
     test-wallpaper repair-desktop 修复桌面壁纸（隐藏并重绘壁纸层）
     test-wallpaper desk           诊断：打印桌面层采样点的像素与窗口
-    test-wallpaper fade-demo [单侧毫秒] [保持毫秒]  诊断：单独跑一次黑场过渡（停在全黑，可抓屏）
+    test-wallpaper image-demo <图片A> [图片B] [溶解毫秒] [保持毫秒]
+                                  诊断：在真实桌面层跑一次图片显示 + 交叉溶解
+    test-wallpaper fade-demo <素材A> <素材B> [溶解毫秒] [保持毫秒]
+                                  诊断：真实宿主路径换片（图片/视频任意方向，可抓屏）
     test-wallpaper --help         显示本帮助
 "
     .to_string()

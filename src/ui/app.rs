@@ -85,16 +85,25 @@ const TILE_MIN_WIDTH: f32 = 132.0;
 /// 而"间隔"这个值本来也不需要 1 秒的精度。
 const SLIDESHOW_PRESETS: [u32; 7] = [10, 30, 60, 300, 900, 1800, 3600];
 
-/// 过渡效果预设：`(效果, 单侧时长毫秒, 按钮文案)`。
+/// 过渡效果：`(效果, 悬停说明)`。
 ///
-/// 文案写的是**总时长**（单侧 × 2）：用户关心的是"换一张要黑多久"，
-/// 而不是两个方向各占多少。
-const TRANSITION_PRESETS: [(Transition, u32, &str); 4] = [
-    (Transition::None, 0, "关闭"),
-    (Transition::Fade, 200, "0.4 秒"),
-    (Transition::Fade, 400, "0.8 秒"),
-    (Transition::Fade, 700, "1.4 秒"),
+/// 只留"关闭 / 淡化"两档。滑动、窗帘那几种靠逐像素硬边铺开，观感更像 PPT
+/// 切换，已经删掉——留一个选项把时间花在打磨上，比留七个都做不精更值。
+///
+/// 效果和时长仍分两行：`选哪种` 和 `多久` 是两件事，混在一行会让人不知道
+/// 自己刚点的是哪一个维度。
+const TRANSITION_EFFECTS: [(Transition, &str); 2] = [
+    (Transition::None, "直接切换，和系统换壁纸一样是瞬时的"),
+    (
+        Transition::Fade,
+        "新图从全透明渐渐浮现，旧壁纸同时淡出（交叉溶解）",
+    ),
 ];
+
+/// 过渡时长预设：`(毫秒, 按钮文案)`。
+///
+/// 文案就是**整段淡入的时长**：新图从全透明到完全不透明用多久。
+const TRANSITION_DURATIONS: [(u32, &str); 3] = [(300, "0.3 秒"), (500, "0.5 秒"), (800, "0.8 秒")];
 
 /// 轮播入口小块的宽度（pt）。放右对齐时要用它算左边留白。
 const SLIDESHOW_CHIP_WIDTH: f32 = 120.0;
@@ -332,7 +341,7 @@ enum Action {
     SetSlideshow(Slideshow),
     /// 让轮播线程立刻切一张。
     SlideshowNext,
-    /// 往轮播清单里添加图片（多选对话框）。
+    /// 往轮播清单里添加素材：图片或视频（多选对话框）。
     AddSlideshowImages,
     /// 从轮播清单里移除一张。
     RemoveSlideshowImage(PathBuf),
@@ -1069,12 +1078,25 @@ impl WallpaperApp {
                     self.notice = Some(Notice::Success("正在切换到下一张…".to_string()));
                 }
                 Action::AddSlideshowImages => {
-                    // 多选对话框：轮播清单天生是"好几张一起加"，
-                    // 一次只让选一张的话，加十张要点十次。
+                    // 多选对话框：轮播清单天生是"好几个一起加"，
+                    // 一次只让选一张的话，加十个要点十次。
+                    //
+                    // 过滤器给三行而不是一行：图片和视频混在同一个列表里，
+                    // 想只挑视频的时候得翻半天；分开放用户自己能切。
+                    // `gif` 归在视频那一行——它是动图，走的是 mpv 那条路。
                     let picked = crate::platform::windows::dialog::pick_files(
-                        "添加轮播图片",
-                        "图片",
-                        "*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp;*.gif",
+                        "添加轮播素材",
+                        &[
+                            (
+                                "图片与视频",
+                                concat!(
+                                    "*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp;*.gif;",
+                                    "*.mp4;*.mkv;*.webm;*.mov;*.m4v",
+                                ),
+                            ),
+                            ("图片", "*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp"),
+                            ("视频", "*.mp4;*.mkv;*.webm;*.mov;*.m4v;*.gif"),
+                        ],
                     );
                     match picked {
                         Ok(paths) if paths.is_empty() => {}
@@ -1087,16 +1109,15 @@ impl WallpaperApp {
                                     Some(Notice::Error(format!("保存轮播设置失败：{err:#}")));
                             } else if added == 0 {
                                 self.notice =
-                                    Some(Notice::Success("这些图片已经在轮播清单里了".to_string()));
+                                    Some(Notice::Success("这些文件已经在轮播清单里了".to_string()));
                             } else {
-                                self.notice = Some(Notice::Success(format!(
-                                    "已添加 {added} 张图片到轮播清单"
-                                )));
+                                self.notice =
+                                    Some(Notice::Success(format!("已添加 {added} 项到轮播清单")));
                             }
                         }
                         Err(err) => {
                             self.notice =
-                                Some(Notice::Error(format!("打开图片对话框失败：{err:#}")));
+                                Some(Notice::Error(format!("打开文件对话框失败：{err:#}")));
                         }
                     }
                 }
@@ -2052,54 +2073,91 @@ impl WallpaperApp {
                     }
 
                     // ── 过渡效果 ──
+                    //
+                    // 分两行：上面选"淡不淡"，下面选"淡多久"。效果为「关闭」时
+                    // 时长那行不画——没有动作可调的时候摆三个按钮只会让人犹豫。
                     ui.label(egui::RichText::new("过渡效果").size(12.0).color(TEXT_SUB));
 
-                    // 配置里的时长可能不是预设值（手改配置、或以后调过预设表）。
-                    // 这时高亮**最接近**的那一档，而不是四个按钮全不亮——
-                    // 全不亮会被读成"我的设置丢了"。
-                    let active = match settings.transition {
-                        Transition::None => Some(0),
-                        Transition::Fade => TRANSITION_PRESETS
-                            .iter()
-                            .enumerate()
-                            .skip(1)
-                            .min_by_key(|(_, (_, ms, _))| ms.abs_diff(settings.transition_ms))
-                            .map(|(index, _)| index),
+                    let effect_chip = |ui: &mut egui::Ui, text: &str, chosen: bool| {
+                        ui.add(
+                            egui::Button::new(egui::RichText::new(text).size(11.5).color(
+                                if chosen {
+                                    egui::Color32::WHITE
+                                } else {
+                                    TEXT_SUB
+                                },
+                            ))
+                            .fill(if chosen { ACCENT } else { CARD_BG })
+                            .min_size(egui::vec2(72.0, 26.0)),
+                        )
                     };
 
-                    ui.horizontal(|ui| {
-                        for (index, &(transition, half_ms, text)) in
-                            TRANSITION_PRESETS.iter().enumerate()
-                        {
-                            let chosen = active == Some(index);
-                            let label = egui::RichText::new(text).size(11.5).color(if chosen {
-                                egui::Color32::WHITE
-                            } else {
-                                TEXT_SUB
-                            });
-                            if ui
-                                .add(
-                                    egui::Button::new(label)
-                                        .fill(if chosen { ACCENT } else { CARD_BG })
-                                        .min_size(egui::vec2(62.0, 26.0)),
-                                )
-                                .on_hover_text(if transition == Transition::None {
-                                    "直接切换，和系统换壁纸一样是瞬时的"
-                                } else {
-                                    "换图时先淡出到黑、再淡入新图。遮罩只盖桌面，任务栏和窗口不受影响"
-                                })
+                    ui.horizontal_wrapped(|ui| {
+                        for &(effect, tip) in TRANSITION_EFFECTS.iter() {
+                            let chosen = settings.transition == effect;
+                            if effect_chip(ui, effect.label(), chosen)
+                                .on_hover_text(tip)
                                 .clicked()
                                 && !chosen
                             {
                                 let mut next = settings.clone();
-                                next.transition = transition;
-                                if transition != Transition::None {
-                                    next.transition_ms = half_ms;
-                                }
+                                next.transition = effect;
                                 actions.push(Action::SetSlideshow(next));
                             }
                         }
                     });
+
+                    if settings.transition != Transition::None {
+                        // 配置里的时长可能不是预设值（手改配置、或以后调过预设表）。
+                        // 这时高亮**最接近**的那一档，而不是三个按钮全不亮——
+                        // 全不亮会被读成"我的设置丢了"。
+                        let active = TRANSITION_DURATIONS
+                            .iter()
+                            .min_by_key(|(ms, _)| settings.transition_ms.abs_diff(*ms))
+                            .map(|(ms, _)| *ms);
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("时长").size(11.0).color(TEXT_WEAK));
+                            ui.add_space(2.0);
+                            for &(ms, text) in TRANSITION_DURATIONS.iter() {
+                                let chosen = active == Some(ms);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(text).size(11.5).color(if chosen {
+                                                egui::Color32::WHITE
+                                            } else {
+                                                TEXT_SUB
+                                            }),
+                                        )
+                                        .fill(if chosen { ACCENT } else { CARD_BG })
+                                        .min_size(egui::vec2(62.0, 26.0)),
+                                    )
+                                    .on_hover_text(
+                                        "新画面从全透明到完全不透明用多久，按钮上就是总时长",
+                                    )
+                                    .clicked()
+                                    && !chosen
+                                {
+                                    let mut next = settings.clone();
+                                    next.transition_ms = ms;
+                                    actions.push(Action::SetSlideshow(next));
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "过渡发生在壁纸层内部：只有画面本身在溶解，桌面图标、任务栏、\
+                                 已打开的窗口都不受影响。只对轮播自动换图生效，「立即切换一张」\
+                                 和手动设壁纸永远是瞬时的。轮到视频时会先定格当前这一帧再溶解，\
+                                 过渡那几百毫秒里画面是静止的。",
+                            )
+                            .size(10.5)
+                            .color(TEXT_WEAK),
+                        );
+                    }
 
                     ui.separator();
 
@@ -2143,7 +2201,7 @@ impl WallpaperApp {
                     if missing > 0 {
                         ui.label(
                             egui::RichText::new(format!(
-                                "有 {missing} 张图片找不到了，轮播会跳过它们"
+                                "有 {missing} 个文件找不到了，轮播会跳过它们"
                             ))
                             .size(10.5)
                             .color(NOTICE_ERR_TEXT),
@@ -2154,7 +2212,7 @@ impl WallpaperApp {
 
                     ui.label(
                         egui::RichText::new(
-                            "视频也能加进清单，但每次都要重建播放器，建议间隔不小于 30 秒。",
+                            "视频会一直循环播放，到切换间隔再换下一个；换视频比换图片慢一点。",
                         )
                         .size(10.5)
                         .color(TEXT_WEAK),
@@ -3090,7 +3148,7 @@ fn add_tile(ui: &mut egui::Ui, width: f32, height: f32) -> bool {
     painter.text(
         egui::pos2(rect.center().x, rect.bottom() - 9.0),
         egui::Align2::CENTER_CENTER,
-        "添加图片",
+        "添加素材",
         egui::FontId::proportional(10.5),
         ACCENT,
     );
@@ -3187,10 +3245,16 @@ fn playlist_tile(
                 );
             }
             Some(ThumbState::Failed(_)) => {
+                // 视频没有可解的封面（缩略图走的是 WIC，只认图片），
+                // 这里别写成"图片"——用户会以为是那张图坏了。
+                let label = match classify(path) {
+                    Some(WallpaperKind::Video) => "视频",
+                    _ => "图片",
+                };
                 painter.text(
                     thumb_rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "图片",
+                    label,
                     egui::FontId::proportional(11.0),
                     TEXT_WEAK,
                 );

@@ -30,7 +30,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 
 use test_wallpaper::platform::windows::capture;
-use test_wallpaper::platform::windows::window::{VideoConfig, WindowConfig, WindowMode};
+use test_wallpaper::platform::windows::window::{
+    VideoConfig, WindowConfig, WindowContent, WindowMode,
+};
 use test_wallpaper::wallpaper::{PlayerCommand, WallpaperFit, WallpaperHost};
 
 fn main() -> Result<()> {
@@ -50,12 +52,12 @@ fn main() -> Result<()> {
         // 不限时：由本程序自己关，避免验证过程中窗口自己消失。
         auto_close: None,
         mount: None,
-        video: Some(VideoConfig {
+        content: Some(WindowContent::Video(VideoConfig {
             path,
             // 自检不该出声。
             volume: 50,
             muted: true,
-        }),
+        })),
         // 鼠标划过窗口不该把自检打断——第一次跑就是被这个坑到，
         // 命令还没发出去窗口已经被一次点击关掉了。
         close_on_click: false,

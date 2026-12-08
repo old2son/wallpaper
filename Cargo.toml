@@ -25,8 +25,6 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_Common",
     # CoInitializeEx / CoCreateInstance / CoTaskMemFree：把上面那个 COM 对话框跑起来
     "Win32_System_Com",
-    # 写 HKCU\Control Panel\Desktop 的壁纸契合度（填充/适应/拉伸/居中/平铺）
-    "Win32_System_Registry",
     # SetConsoleOutputCP：probe 子命令在控制台里输出中文不乱码
     "Win32_System_Console",
     # 宿主窗口的棋盘格绘制（FillRect/GetPixel）与显示器信息（GetMonitorInfoW）
@@ -48,6 +46,15 @@ windows = { version = "0.62", features = [
     "Win32_System_JobObjects",
     # OpenProcess：拿到 mpv 的进程句柄才能把它塞进作业
     "Win32_System_Threading",
+    # WIC：解码静态图片（png/jpg/webp/tiff 全都能读），再交给 Direct2D。
+    # 这是系统自带的解码栈，和缩略图那条路同源，仍然零第三方依赖。
+    "Win32_Graphics_Imaging",
+    # Direct2D：把图片按契合度画到交换链上，`DrawBitmap` 自带的 opacity
+    # 参数正好就是"交叉溶解"需要的东西——省掉一整套 HLSL 管线。
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    # GENERIC_READ：WIC 的 CreateDecoderFromFilename 需要一个访问权限参数
+    "Win32_Storage_FileSystem",
 ] }
 
 # 配置文件序列化
