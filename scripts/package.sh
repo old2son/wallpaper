@@ -30,5 +30,9 @@ done
 echo "==> 完成：$(pwd)/$DIST"
 ls -lh "$DIST"
 echo
-echo "装成屏保：右键 dist/test-wallpaper.scr → 安装，"
-echo "或者 设置 → 个性化 → 锁屏界面 → 屏幕保护程序 → 选中它。"
+echo "装成屏保（二选一）："
+echo "  1) 在 dist 目录里跑：test-wallpaper.scr scr-install"
+echo "     等待时间与「恢复时显示登录屏幕」请在 Windows 屏保设置里改："
+echo "     control desk.cpl,,@screensaver"
+echo "  2) 右键 dist/test-wallpaper.scr → 安装"
+echo "     或者 设置 → 个性化 → 锁屏界面 → 屏幕保护程序 → 浏览到它"

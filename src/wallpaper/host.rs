@@ -60,6 +60,13 @@ use crate::wallpaper::slideshow::Transition;
 /// 应该报错而不是干等。
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 延迟显示时，等"第一个画面真的呈上去"的上限。
+///
+/// 视频首次起播要等 mpv 建 VO、解出第一帧，实测 200～600ms，机械硬盘或
+/// 大分辨率素材会更久。3 秒没等到就不再等：宁可露一帧黑底，也不能让屏保
+/// 迟迟不出现——那看起来就像程序卡死了。
+const READY_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// 一次视频壁纸的启动结果。
 ///
 /// 只回传"能拿去展示/排查"的事实，不回传播放器本身——播放器必须在
@@ -177,6 +184,18 @@ impl WallpaperHost {
                             return Err(err);
                         }
                     };
+
+                // 延迟显示：窗口和渲染器都建好了，但窗口还没露脸。等第一帧
+                // 真的呈上去再显示，用户看到的是"桌面直接变成画面"，而不是
+                // 先一屏底色再跳成画面。
+                if config.show_when_ready {
+                    if let Err(err) = renderers.wait_visible(READY_TIMEOUT) {
+                        log::warn!(
+                            "第一个画面在 {READY_TIMEOUT:?} 内没就绪，仍然显示窗口：{err:#}"
+                        );
+                    }
+                    host.show();
+                }
 
                 let info = host.info();
                 let _ = ready_tx.send(Ok(HostReady {
@@ -417,8 +436,9 @@ struct Renderers {
 impl Renderers {
     /// 按窗口配置起第一个渲染器。
     ///
-    /// 返回时画面**已经在屏幕上**：图片是同步 `Present` 过的，视频是 mpv
-    /// 已经起来的。所以主线程可以立刻认为"壁纸已生效"。
+    /// 图片路径返回时画面**已经在屏幕上**（同步 `Present` 过）；视频路径只保证
+    /// mpv 进程起来了，画面还要等 VO 出帧——需要确定"能看了"请调
+    /// [`Self::wait_visible`]。
     fn start(
         content: Option<&WindowContent>,
         hwnd: isize,
@@ -454,6 +474,18 @@ impl Renderers {
         }
 
         Ok(renderers)
+    }
+
+    /// 等第一个画面真的能看见，最多等 `timeout`。
+    ///
+    /// 图片是同步画完的，调用时就已经在屏幕上了，直接返回；视频要等 mpv 的
+    /// VO 配置完成并解出第一帧。只用于**启动时**决定窗口何时露脸，
+    /// 换片路径不用它（那里宁可直切，也不能让旧画面停在那儿等）。
+    fn wait_visible(&mut self, timeout: Duration) -> Result<()> {
+        match self.player.as_mut() {
+            Some(player) => player.wait_first_frame(timeout),
+            None => Ok(()),
+        }
     }
 
     /// 换一张壁纸。

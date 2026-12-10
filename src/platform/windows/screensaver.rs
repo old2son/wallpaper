@@ -39,7 +39,9 @@ const ARM_DELAY: Duration = Duration::from_millis(400);
 /// 记录进入屏保时的光标位置，之后每次 [`Self::poll`] 判断"鼠标有没有挪开、
 /// 有没有键被按下"。
 pub struct InputWatch {
-    origin: POINT,
+    /// 进入屏保时的光标位置。读不到时为 `None`——绝不能拿 `(0, 0)` 顶替：
+    /// 鼠标不在左上角的话，第一次轮询就会判成"移动过"，屏保刚出来就退出。
+    origin: Option<POINT>,
     tolerance: i32,
     armed_at: Instant,
 }
@@ -48,7 +50,7 @@ impl InputWatch {
     /// 记下当前光标位置，开始监视。
     pub fn new(tolerance: i32) -> Self {
         Self {
-            origin: cursor_position().unwrap_or_default(),
+            origin: cursor_position(),
             tolerance: tolerance.max(1),
             armed_at: Instant::now(),
         }
@@ -63,15 +65,14 @@ impl InputWatch {
         }
 
         if let Some(point) = cursor_position() {
-            if (point.x - self.origin.x).abs() > self.tolerance
-                || (point.y - self.origin.y).abs() > self.tolerance
-            {
-                return true;
-            }
-            // 光标没动但起点读不到（`new` 里失败了）：这里顺手补记一次，
-            // 否则会一直拿 (0,0) 当基准，鼠标只要不在左上角就立刻"退出"。
-            if self.origin.x == 0 && self.origin.y == 0 && (point.x != 0 || point.y != 0) {
-                self.origin = point;
+            match self.origin {
+                // 起点没读到：拿这一帧补记，本轮不判移动（否则必然误判）。
+                None => self.origin = Some(point),
+                Some(origin) => {
+                    if moved_beyond(origin, point, self.tolerance) {
+                        return true;
+                    }
+                }
             }
         }
 
@@ -93,6 +94,14 @@ pub fn hide_cursor() {
 pub fn restore_cursor() {
     // SAFETY: 同上。
     unsafe { while ShowCursor(true) < 0 {} }
+}
+
+/// 从 `origin` 挪到 `point` 是否**超过**容差。
+///
+/// 抽成纯函数只为可测：判定用的是"严格大于"，正好等于容差不算移动——
+/// 高 DPI 下指针常有 1～2 像素的抖动，用 `>=` 会让屏保自己跳掉。
+fn moved_beyond(origin: POINT, point: POINT, tolerance: i32) -> bool {
+    (point.x - origin.x).abs() > tolerance || (point.y - origin.y).abs() > tolerance
 }
 
 /// 当前光标位置（屏幕物理像素）。
@@ -133,5 +142,22 @@ mod tests {
         // 刚构造的监视器一定在热身期内——不管鼠标此刻在哪。
         let mut watch = InputWatch::new(2);
         assert!(!watch.poll());
+    }
+
+    #[test]
+    fn 位移正好等于容差不算移动() {
+        let origin = POINT { x: 100, y: 100 };
+        assert!(!moved_beyond(origin, POINT { x: 102, y: 98 }, 2));
+        // 差一个像素就判移动：这也是"抖动"和"人手"的分界。
+        assert!(moved_beyond(origin, POINT { x: 103, y: 100 }, 2));
+        assert!(moved_beyond(origin, POINT { x: 100, y: 97 }, 2));
+    }
+
+    #[test]
+    fn 副屏负坐标也能正确判定() {
+        // 主屏左侧的副屏，光标坐标可以是负数；abs 比较不受影响。
+        let origin = POINT { x: -1500, y: 300 };
+        assert!(!moved_beyond(origin, POINT { x: -1501, y: 301 }, 2));
+        assert!(moved_beyond(origin, POINT { x: -1400, y: 300 }, 2));
     }
 }

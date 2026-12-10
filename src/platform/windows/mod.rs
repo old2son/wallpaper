@@ -17,6 +17,8 @@
 //! - [`thumbnail`]：用系统 Shell 缩略图接口给界面取预览图（零新依赖）。
 //! - [`app_icon`]：程序封面，窗口图标与托盘图标共用同一张图。
 //! - [`screensaver`]：屏保要用的系统交互——隐藏光标、判定"用户回来了"。
+//! - [`screensaver_settings`]：把「用哪个 `.scr`、等多久、恢复时是否登录」写进
+//!   系统（注册表 + SPI + 广播），让 Windows 认得并自动启动。
 //!
 //! 探测与挂载刻意拆成两个模块：前者只能读，后者会改桌面。混在一起以后
 //! 没人敢保证 `probe` 子命令还是只读的。
@@ -35,6 +37,7 @@ pub mod image_view;
 pub mod job;
 pub mod mount;
 pub mod screensaver;
+pub mod screensaver_settings;
 pub mod single_instance;
 pub mod thumbnail;
 pub mod tray;

@@ -19,9 +19,11 @@ use test_wallpaper::platform::windows::app_icon::IconImage;
 use test_wallpaper::platform::windows::mount::{self, MountOptions, MountReport, MountStrategy};
 use test_wallpaper::platform::windows::tray::{self, Tray, TrayCommand, TrayState};
 use test_wallpaper::platform::windows::window::{
-    self, VideoConfig, WindowConfig, WindowContent, WindowMode,
+    self, Backdrop, VideoConfig, WindowConfig, WindowContent, WindowMode,
 };
-use test_wallpaper::platform::windows::{desktop, desktop_wallpaper, dpi, single_instance};
+use test_wallpaper::platform::windows::{
+    desktop, desktop_wallpaper, dpi, screensaver_settings, single_instance,
+};
 use test_wallpaper::ui;
 use test_wallpaper::wallpaper::model::{classify, display_name, WallpaperFit, WallpaperKind};
 use test_wallpaper::wallpaper::{Fade, Service, Transition, WallpaperHost};
@@ -70,11 +72,40 @@ fn main() -> Result<()> {
                 limit,
             )
         }
-        Some("/p") | Some("/P") | Some("/c") | Some("/C") => {
-            // `/p <hwnd>` 是控制面板里的预览，`/c`/无参数是设置对话框。
-            // 第一版都不做：预览要能嵌进别人的子窗口，设置对话框直接复用现有
-            // 界面即可。现在安静退出，比弹出半个界面让人不知所措好。
-            log::info!("屏保参数 {} 尚未实现，直接退出", args[0]);
+        Some("/p") | Some("/P") => {
+            // `/p <hwnd>` 是控制面板里那个小预览框：得把渲染器嵌成别人的子窗口，
+            // 第一版不做。安静退出，比弹半个界面让人不知所措好。
+            log::info!("屏保预览参数 {} 暂不支持，直接退出", args[0]);
+            Ok(())
+        }
+        Some("/c") | Some("/C") => run_ui_entry(),
+        // `/c:<hwnd>` 是控制面板「设置...」按钮的调用形式，hwnd 用不上：
+        // 我们打开自己的管理界面，屏保设置就在里面的「本地播放管理」。
+        Some(arg) if is_settings_request(arg) => run_ui_entry(),
+        Some("scr-status") => {
+            // 只读：看一眼系统里现在用的是哪个屏保、等多久、恢复时锁不锁。
+            desktop::ensure_utf8_console();
+            print_screensaver_state(&screensaver_settings::read()?);
+            Ok(())
+        }
+        Some("scr-install") => {
+            // 把自己装成系统屏保：exe 旁边补一个 .scr，再写注册表 + 通知系统。
+            // 等待时间、恢复登录不碰——那两项由 Windows 自带的屏保对话框管。
+            desktop::ensure_utf8_console();
+            let snapshot = screensaver_settings::install()?;
+            println!("已安装为系统屏保");
+            print_screensaver_state(&snapshot);
+            if screensaver_settings::minutes_of(snapshot.settings.timeout_secs) == 0 {
+                println!("提示：等待时间是 0，系统不会自动启动。");
+                println!("      运行 control desk.cpl,,@screensaver 把「等待」设成非零。");
+            }
+            Ok(())
+        }
+        Some("scr-uninstall") => {
+            desktop::ensure_utf8_console();
+            let snapshot = screensaver_settings::uninstall()?;
+            println!("已从系统屏保中移除");
+            print_screensaver_state(&snapshot);
             Ok(())
         }
         Some("repair-desktop") => {
@@ -145,6 +176,9 @@ fn main() -> Result<()> {
                     content: None,
                     close_on_click: false,
                     topmost: false,
+                    // 这个入口本来就是"看窗口里的棋盘格对不对"，必须画格子。
+                    backdrop: Backdrop::Checker,
+                    show_when_ready: false,
                 })?;
             window.mount_to_desktop(MountOptions::default())?;
 
@@ -203,13 +237,19 @@ fn main() -> Result<()> {
                 .get(4)
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(2500);
-            let effect = parse_transition(args.get(5))?;
+            // 第 6 位是效果名；以 `--` 开头的开关（`--windowed` / `--scr`）
+            // 可以占这个位置，别当成效果名报错。
+            let effect = parse_transition(args.get(5).filter(|value| !value.starts_with("--")))?;
             // 可选 `--windowed`：改用普通窗口、不挂桌面。
             //
             // 验证几何转场必须用这条通道：挂到桌面层后，壁纸被前台窗口整块盖住，
             // 全屏截图里只剩前台窗口，什么都抓不到；普通窗口会浮到最前面，
             // 抓屏才看得到画面。
             let windowed = args.iter().any(|value| value == "--windowed");
+            // 可选 `--scr`：用**屏保的窗口形态**（全屏 + 置顶 + 不挂载）跑一遍。
+            // 屏保出问题时用它复现：既保留可抓屏的性质（置顶窗口不会被前台盖住），
+            // 又带上 `topmost` 这个屏保独有的变量。
+            let scr_shape = args.iter().any(|value| value == "--scr");
 
             let first_path = std::path::PathBuf::from(first);
             let content = match classify(&first_path) {
@@ -230,14 +270,25 @@ fn main() -> Result<()> {
                         WindowMode::Fullscreen
                     },
                     auto_close: None,
-                    mount: if windowed {
+                    mount: if windowed || scr_shape {
                         None
                     } else {
                         Some(MountOptions::default())
                     },
                     content: Some(content),
                     close_on_click: false,
-                    topmost: false,
+                    topmost: scr_shape,
+                    // 诊断入口保留棋盘格：画面没出来时能立刻分辨"没画"还是
+                    // "画了没上屏"。但 `--scr` 是屏保的复现通道，必须和屏保
+                    // 用同一套观感参数——否则"屏保露出棋盘格"这种问题在这里
+                    // 永远复现不出来。
+                    backdrop: if scr_shape {
+                        Backdrop::Black
+                    } else {
+                        Backdrop::Checker
+                    },
+                    // 同理：屏保等首帧就绪才显示，诊断通道要能验证这段时序。
+                    show_when_ready: scr_shape,
                 },
                 WallpaperFit::Fill,
             )?;
@@ -350,27 +401,100 @@ fn main() -> Result<()> {
             // 打错子命令时明确报错。静默启动界面会让人以为参数被忽略了。
             bail!("未知子命令：{other}\n\n{}", help_text());
         }
-        None => {
-            // 单实例保护：两个壁纸进程会各自催生壁纸层、各自挂窗口，
-            // 画面互相覆盖，退出时还会互相拆楼层。
-            match single_instance::acquire()? {
-                single_instance::Acquired::Owner(guard) => {
-                    // 必须绑到具名变量：写成 `_` 会立刻 drop，互斥量随即释放，
-                    // 保护形同虚设。
-                    let _guard = guard;
-                    run_desktop_app()
-                }
-                single_instance::Acquired::AlreadyRunning => {
-                    // 已有实例在跑：不要弹框报错，直接把它的界面叫出来——
-                    // 用户双击图标的本意几乎总是"我要看到界面"。
-                    log::info!("已有实例在运行，尝试唤回它的界面");
-                    if single_instance::wake_existing() {
-                        Ok(())
-                    } else {
-                        single_instance::notify_already_running();
-                        Ok(())
-                    }
-                }
+        None => run_ui_entry(),
+    }
+}
+
+/// 屏保的 `/c:<hwnd>` 调用：控制面板点「设置...」时会走这里。
+///
+/// 只认前缀，不看后面的 hwnd——我们不打算把界面嵌进那个对话框。
+fn is_settings_request(arg: &str) -> bool {
+    arg.to_ascii_lowercase().starts_with("/c:")
+}
+
+/// 把系统里的屏保状态打印成人能读的几行。
+///
+/// 「等待时间」「恢复登录」只读：这两项归 Windows 自带的屏保对话框管，
+/// 这里读回来只是让用户知道"现在装上去会按什么条件触发"。
+fn print_screensaver_state(snapshot: &screensaver_settings::Snapshot) {
+    let settings = &snapshot.settings;
+    match &settings.program {
+        Some(path) => {
+            let state = if screensaver_settings::is_installed(path) {
+                "文件在"
+            } else {
+                "文件已经不在了，重新安装一次"
+            };
+            println!("屏保程序：{}（{state}）", path.display());
+        }
+        None => println!("屏保程序：未设置"),
+    }
+    let minutes = screensaver_settings::minutes_of(settings.timeout_secs);
+    if minutes == 0 {
+        println!("启动条件：等待时间为 0（从不自动启动）——装了也不会出来，");
+        println!("          去 Windows 屏保设置里把「等待」调大");
+    } else {
+        println!("启动条件：空闲 {minutes} 分钟（由 Windows 屏保设置决定）");
+    }
+    println!(
+        "屏保开关：{}",
+        if settings.active {
+            "已启用"
+        } else {
+            "已关闭"
+        }
+    );
+    println!(
+        "恢复登录：{}（由 Windows 屏保设置决定）",
+        if settings.secure {
+            "要求登录"
+        } else {
+            "直接回到桌面"
+        }
+    );
+
+    let locked = snapshot.locked;
+    if locked.any() {
+        let mut fields = Vec::new();
+        if locked.program {
+            fields.push("程序");
+        }
+        if locked.timeout {
+            fields.push("等待时间");
+        }
+        if locked.active {
+            fields.push("开关");
+        }
+        if locked.secure {
+            fields.push("恢复登录");
+        }
+        println!("注意：{} 由组策略管理，改这里不会生效", fields.join(" / "));
+    }
+}
+
+/// 打开桌面程序（界面 + 托盘 + 壁纸）。
+///
+/// 单个进程只能有一个事件循环，所以这里是**全进程唯一**的界面入口：
+/// 无参数启动、`.scr /c` 都是同一条路。
+fn run_ui_entry() -> Result<()> {
+    // 单实例保护：两个壁纸进程会各自催生壁纸层、各自挂窗口，
+    // 画面互相覆盖，退出时还会互相拆楼层。
+    match single_instance::acquire()? {
+        single_instance::Acquired::Owner(guard) => {
+            // 必须绑到具名变量：写成 `_` 会立刻 drop，互斥量随即释放，
+            // 保护形同虚设。
+            let _guard = guard;
+            run_desktop_app()
+        }
+        single_instance::Acquired::AlreadyRunning => {
+            // 已有实例在跑：不要弹框报错，直接把它的界面叫出来——
+            // 用户双击图标的本意几乎总是"我要看到界面"。
+            log::info!("已有实例在运行，尝试唤回它的界面");
+            if single_instance::wake_existing() {
+                Ok(())
+            } else {
+                single_instance::notify_already_running();
+                Ok(())
             }
         }
     }
@@ -675,6 +799,9 @@ fn run_host_command(args: &[String]) -> Result<()> {
         close_on_click: true,
         // 验证窗口不抢 Z 序：它只需要盖住桌面，不需要盖住任务栏。
         topmost: false,
+        // `host` 子命令就是来验证几何的，棋盘格必须保留。
+        backdrop: Backdrop::Checker,
+        show_when_ready: false,
     };
 
     let started = std::time::Instant::now();
@@ -952,17 +1079,24 @@ fn help_text() -> String {
     test-wallpaper desk           诊断：打印桌面层采样点的像素与窗口
     test-wallpaper image-demo <图片A> [图片B] [溶解毫秒] [保持毫秒]
                                   诊断：在真实桌面层跑一次图片显示 + 交叉溶解
-    test-wallpaper fade-demo <素材A> <素材B> [毫秒] [保持] [效果] [--windowed]
+    test-wallpaper fade-demo <素材A> <素材B> [毫秒] [保持] [效果] [--windowed|--scr]
                                   诊断：真实宿主路径换片（图片/视频任意方向，可抓屏）
                                   效果：淡化 / 滑动 / 上滑 / 中心展开 / 窗帘（默认淡化）
                                   --windowed：普通窗口、不挂桌面，抓屏不会被前台窗口挡住
+                                  --scr：屏保形态（全屏置顶 + 黑底 + 等首帧才显示）
+    test-wallpaper scr-install    把自己装成系统屏保（只写程序路径 + 启用）
+    test-wallpaper scr-uninstall  从系统屏保里移除（清掉 SCRNSAVE.EXE 并关掉开关）
+    test-wallpaper scr-status     打印系统里的屏保设置（只读）
     test-wallpaper --help         显示本帮助
 
 屏保:
-    把 exe 复制一份改名成 test-wallpaper.scr，就能在
-    设置 → 个性化 → 锁屏界面 → 屏幕保护程序 里选到它。系统调用时传 /s。
-    /p（控制面板预览）和 /c（设置对话框）还没做，会直接退出。
-    素材和过渡跟随壁纸配置：轮播清单非空就按清单轮，否则放当前壁纸。
+    一般不用改文件名，直接 `scr-install`：它会在 exe 旁边补一个 test-wallpaper.scr，
+    再写注册表和通知系统，之后到点自动启动。素材和过渡跟随壁纸配置：
+    轮播清单非空就按清单轮，否则放当前壁纸；视频一律静音。
+    「等待多久」「恢复时显示登录屏幕」请用 Windows 自带的屏保设置：
+        控制面板 / 设置 → 个性化 → 锁屏界面 → 屏幕保护程序
+        （或运行 control desk.cpl,,@screensaver）
+    系统调用约定：/s 运行（等同 scr）、/c 打开本管理界面、/p 预览暂不支持。
 "
     .to_string()
 }

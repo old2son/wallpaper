@@ -31,7 +31,7 @@ use anyhow::{bail, Context, Result};
 
 use test_wallpaper::platform::windows::capture;
 use test_wallpaper::platform::windows::window::{
-    VideoConfig, WindowConfig, WindowContent, WindowMode,
+    Backdrop, VideoConfig, WindowConfig, WindowContent, WindowMode,
 };
 use test_wallpaper::wallpaper::{PlayerCommand, WallpaperFit, WallpaperHost};
 
@@ -63,6 +63,9 @@ fn main() -> Result<()> {
         close_on_click: false,
         // 自检窗口不抢 Z 序：它只要浮在普通窗口之上，不需要盖住任务栏。
         topmost: false,
+        // 自检时画面可能还没上来，棋盘格能区分"没画"和"画了看不见"。
+        backdrop: Backdrop::Checker,
+        show_when_ready: false,
     };
 
     // 这个自检只关心暂停/恢复，铺法用默认的「填充」。

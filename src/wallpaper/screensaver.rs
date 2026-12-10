@@ -29,7 +29,9 @@ use anyhow::{bail, Result};
 
 use crate::platform::windows::screensaver::{self, InputWatch, DEFAULT_TOLERANCE};
 use crate::platform::windows::single_instance::{self, Acquired};
-use crate::platform::windows::window::{VideoConfig, WindowConfig, WindowContent, WindowMode};
+use crate::platform::windows::window::{
+    Backdrop, VideoConfig, WindowConfig, WindowContent, WindowMode,
+};
 use crate::storage::config::config_path;
 use crate::storage::Config;
 use crate::wallpaper::command::PlayerCommand;
@@ -68,9 +70,11 @@ pub fn run(tolerance: i32, limit: Option<Duration>) -> Result<()> {
         bail!("没有可播放的素材：请先在壁纸界面里设置壁纸，或给轮播加上素材");
     }
 
-    // 光标必须在**任何**退出路径上都能恢复，包括后面的 `?` 提前返回和 panic，
-    // 所以用 RAII 而不是手工配对两次调用。
-    let _cursor = CursorGuard::hide();
+    // 监视器要在**建窗之前**就位。等首帧最多要 3 秒（mpv 冷启动实测 0.5～2.3 秒），
+    // 这段时间窗口还没露脸、屏幕上还是桌面；如果监视器晚于建窗才创建，用户在这
+    // 期间动鼠标就会被当成"进入屏保时的初始位置"，之后怎么动都不退出——表现为
+    // 光标已经藏了、画面出来了、却怎么碰都不走。
+    let mut watch = InputWatch::new(tolerance.max(DEFAULT_TOLERANCE));
 
     // 这一段是"切进屏保"的观感来源：起窗口、解码第一帧、mpv 起播。
     // 图片是同步呈现的，视频要等 mpv 起播，这段时间屏幕上还是桌面。
@@ -78,10 +82,16 @@ pub fn run(tolerance: i32, limit: Option<Duration>) -> Result<()> {
     let mut host = WallpaperHost::start(window_config(&playlist[0]), config.image_fit)?;
     log::info!("屏保首帧已就绪，用时 {} ms", started.elapsed().as_millis());
 
+    // 光标放到画面**真的出现之后**才藏。等首帧这段时间屏幕上还是桌面，
+    // 提前把指针藏掉会让人以为系统卡住了——用户看到的应该是"桌面 → 画面"，
+    // 而不是"桌面 + 鼠标消失 → 画面"。
+    //
+    // 仍然是 RAII：从这里到函数结束的所有退出路径（含 `?` 和 panic）都会恢复。
+    let _cursor = CursorGuard::hide();
+
     let interval = Duration::from_secs(config.slideshow.interval_secs as u64);
     let fade = config.slideshow.fade();
     let deadline = limit.map(|span| Instant::now() + span);
-    let mut watch = InputWatch::new(tolerance.max(DEFAULT_TOLERANCE));
     let mut index = 0usize;
     let mut next = Instant::now() + interval;
 
@@ -190,6 +200,10 @@ fn window_config(path: &Path) -> WindowConfig {
         close_on_click: false,
         // 盖住任务栏和一切置顶窗口；屏保的定义就是"屏幕上只剩画面"。
         topmost: true,
+        // 屏保最怕"先一屏棋盘格、再跳成画面"：用户从桌面切过来，第一眼就是
+        // 这块格子。所以铺纯黑，并且等第一帧真的出来了才显示窗口。
+        backdrop: Backdrop::Black,
+        show_when_ready: true,
     }
 }
 
@@ -245,11 +259,7 @@ mod tests {
     #[test]
     fn 有轮播清单时只放清单里的() {
         let (dir, png, mp4) = fixture("list");
-        let config = config_of(
-            vec![mp4.clone(), png.clone()],
-            Some(png),
-            Some(mp4.clone()),
-        );
+        let config = config_of(vec![mp4.clone(), png.clone()], Some(png), Some(mp4.clone()));
 
         assert_eq!(playlist(&config), vec![mp4, dir.join("a.png")]);
         let _ = fs::remove_dir_all(dir);

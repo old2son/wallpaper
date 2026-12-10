@@ -32,7 +32,9 @@ use super::model::{classify, is_supported_video, PlaybackState, WallpaperFit, Wa
 use super::slideshow::Slideshow;
 use crate::platform::windows::dialog;
 use crate::platform::windows::mount::MountOptions;
-use crate::platform::windows::window::{VideoConfig, WindowConfig, WindowContent, WindowMode};
+use crate::platform::windows::window::{
+    Backdrop, VideoConfig, WindowConfig, WindowContent, WindowMode,
+};
 use crate::storage::Config;
 
 /// 壁纸管理器。
@@ -575,6 +577,14 @@ impl WallpaperManager {
             close_on_click: false,
             // 壁纸必须待在桌面图标**下面**：抢 Z 序会挡住图标和正常窗口。
             topmost: false,
+            // 挂载时 mpv 还没出帧，中间那段空档铺黑而不是棋盘格——壁纸窗口
+            // 就在桌面上，铺格子会被用户看得一清二楚。
+            backdrop: Backdrop::Black,
+            // 壁纸**不能**延迟显示：挂载流程（`SetParent` 进 WorkerW 之后
+            // `SetWindowPos(... SWP_SHOWWINDOW)`）本身就要把窗口显示出来，
+            // 在这里设 true 也不起作用，只会让人误会。屏保是独立顶层窗口，
+            // 那条路径才用得上。
+            show_when_ready: false,
         };
 
         let host = WallpaperHost::start(window_config, fit)

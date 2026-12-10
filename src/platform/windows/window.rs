@@ -65,6 +65,11 @@ const CLASS_NAME: &str = "TestWallpaperHost";
 /// 自动关闭定时器的 ID。`WM_TIMER` 只靠这个 ID 区分，别和别的定时器撞号即可。
 const TIMER_ID_AUTO_CLOSE: usize = 1;
 
+/// `GWLP_USERDATA` 里的一位标志：未挂载时点击是否关闭窗口。
+const FLAG_CLOSE_ON_CLICK: isize = 1;
+/// 同上，第二位：没有内容时铺棋盘格而不是纯黑。
+const FLAG_CHECKER_BACKDROP: isize = 1 << 1;
+
 /// "有新命令待处理"的自定义消息。
 ///
 /// `WM_APP`（0x8000）之后的编号是留给应用自用的，系统不会占用。
@@ -166,6 +171,20 @@ pub enum WindowContent {
     Video(VideoConfig),
 }
 
+/// 窗口没有内容覆盖时铺什么底色。
+///
+/// 这层底色只在"窗口已经出现、画面还没呈上去"的空档里被人看见，所以它决定了
+/// 启动瞬间的观感：诊断入口要棋盘格（能一眼看出尺寸、DPI、是否铺满），
+/// 正式壁纸和屏保要纯黑——万一还有别的异步空档，黑一下也不刺眼。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Backdrop {
+    /// 纯黑。正式路径用。
+    #[default]
+    Black,
+    /// 棋盘格 + 边框 + 中心十字。只在诊断入口用。
+    Checker,
+}
+
 /// 创建窗口的参数。
 #[derive(Debug, Clone)]
 pub struct WindowConfig {
@@ -197,6 +216,14 @@ pub struct WindowConfig {
     /// 就是"用户离开后整个屏幕只剩画面"。壁纸和调试窗口都不开——桌面壁纸
     /// 本来就该待在图标下面，抢占 Z 序会挡住正常操作。
     pub topmost: bool,
+    /// 没有内容覆盖时铺什么底色。
+    pub backdrop: Backdrop,
+    /// 创建后是否**先不显示**，等第一个画面真的就绪再 [`HostWindow::show`]。
+    ///
+    /// 视频是异步出画的：mpv 进程起来了不等于画面已经呈上去，中间有几百毫秒
+    /// 只有底色。屏保必须开——用户从桌面切到屏保，最刺眼的就是先看到一屏
+    /// 棋盘格再突然变成画面。诊断入口必须关，因为自检恰恰需要窗口立刻可见。
+    pub show_when_ready: bool,
 }
 
 impl Default for WindowConfig {
@@ -208,6 +235,8 @@ impl Default for WindowConfig {
             content: None,
             close_on_click: true,
             topmost: false,
+            backdrop: Backdrop::Black,
+            show_when_ready: false,
         }
     }
 }
@@ -234,6 +263,9 @@ pub struct HostInfo {
 pub struct HostWindow {
     hwnd: HWND,
     info: HostInfo,
+    /// 还没执行的置顶请求。延迟显示时窗口尚未出现，`SetWindowPos` 只能等
+    /// [`Self::show`] 那一刻再补——提前调用会把它显示出来，白白破坏了时序。
+    pending_topmost: bool,
 }
 
 impl HostWindow {
@@ -284,20 +316,23 @@ impl HostWindow {
             )
         }?;
 
-        // 把"点击是否关闭"存进窗口的用户数据槽。
+        // 把"点击是否关闭"和"底色"一起存进窗口的用户数据槽。
         //
         // `wnd_proc` 是个静态回调，拿不到 `WindowConfig`，只能从窗口自己身上读。
         // 用 `GWLP_USERDATA` 而不是再开一个全局表：这个槽位本来就是给应用
         // 挂自定义数据的，而且会随窗口一起销毁，不会在窗口多了以后泄漏条目。
         //
-        // 存 1/0 而不是指针，读取方不需要任何 unsafe 解引用。
+        // 存位标志而不是指针，读取方不需要任何 unsafe 解引用。
         // SAFETY: 句柄刚创建成功，槽位原先为空（我们自己的窗口类，没人用过）。
         unsafe {
-            SetWindowLongPtrW(
-                hwnd,
-                GWLP_USERDATA,
-                if config.close_on_click { 1 } else { 0 },
-            );
+            let mut flags = 0isize;
+            if config.close_on_click {
+                flags |= FLAG_CLOSE_ON_CLICK;
+            }
+            if config.backdrop == Backdrop::Checker {
+                flags |= FLAG_CHECKER_BACKDROP;
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, flags);
         }
 
         if let Some(limit) = config.auto_close {
@@ -310,33 +345,41 @@ impl HostWindow {
             }
         }
 
-        // SW_SHOWNOACTIVATE：显示但**不抢焦点**。抢焦点会打断用户正在做的事，
-        // 而且壁纸窗口本来就不该是前台窗口。
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-
-        // 屏保要压住任务栏和一切置顶窗口。`SWP_SHOWWINDOW` 顺带把窗口显示出来，
-        // 所以放在 ShowWindow 之后、UpdateWindow 之前：先到最高层，再画第一帧。
-        if config.topmost {
-            // SAFETY: hwnd 刚创建成功；不移动、不改尺寸，只换 Z 序。
+        let mut pending_topmost = false;
+        if config.show_when_ready {
+            // 先不显示：调用方拿到第一个画面后再调 `show`。
+            // 定时器照常挂着——它只管"多久后关闭"，和可见性无关。
+            pending_topmost = config.topmost;
+            log::debug!("窗口已创建但暂不显示，等第一个画面就绪");
+        } else {
+            // SW_SHOWNOACTIVATE：显示但**不抢焦点**。抢焦点会打断用户正在做的事，
+            // 而且壁纸窗口本来就不该是前台窗口。
             unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
-        }
 
-        // UpdateWindow 强制立刻走一次 WM_PAINT，这样窗口一出现就是画好的，
-        // 不会先闪一下未绘制的内容。也让后面的像素自检能马上读到颜色。
-        unsafe {
-            let _ = UpdateWindow(hwnd);
+            // 屏保要压住任务栏和一切置顶窗口。`SWP_SHOWWINDOW` 顺带把窗口显示出来，
+            // 所以放在 ShowWindow 之后、UpdateWindow 之前：先到最高层，再画第一帧。
+            if config.topmost {
+                // SAFETY: hwnd 刚创建成功；不移动、不改尺寸，只换 Z 序。
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+
+            // UpdateWindow 强制立刻走一次 WM_PAINT，这样窗口一出现就是画好的，
+            // 不会先闪一下未绘制的内容。也让后面的像素自检能马上读到颜色。
+            unsafe {
+                let _ = UpdateWindow(hwnd);
+            }
         }
 
         let info = collect_info(hwnd, config.mode);
@@ -351,7 +394,48 @@ impl HostWindow {
             info.dpi
         );
 
-        Ok(Self { hwnd, info })
+        Ok(Self {
+            hwnd,
+            info,
+            pending_topmost,
+        })
+    }
+
+    /// 显示窗口（配套 [`WindowConfig::show_when_ready`]）。
+    ///
+    /// 幂等：重复调用只是把窗口再抬一次。窗口已经销毁时安静返回——延迟显示的
+    /// 窗口很可能在"等画面"的几百毫秒里就被关掉了，那不是错误。
+    pub fn show(&mut self) {
+        // SAFETY: 只读查询；句柄无效时返回 0 而不是崩溃。
+        if self.hwnd.is_invalid() || unsafe { IsWindow(Some(self.hwnd)).0 } == 0 {
+            return;
+        }
+        // SAFETY: 句柄有效，且来自本进程创建的窗口。
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        if self.pending_topmost {
+            // SAFETY: 同 create 里的置顶调用。
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+            self.pending_topmost = false;
+        }
+        // 立刻走一次 WM_PAINT，把底色在窗口出现前就画好。
+        // SAFETY: 同上。
+        unsafe {
+            let _ = UpdateWindow(self.hwnd);
+        }
+        self.info = collect_info(self.hwnd, self.info.mode);
+        log::info!("宿主窗口已显示 hwnd=0x{:08X}", self.info.hwnd as u32);
     }
 
     pub fn info(&self) -> HostInfo {
@@ -780,7 +864,13 @@ fn is_mounted(hwnd: HWND) -> bool {
 /// 宁可让验证窗口多活几秒，也不要把正式壁纸误关掉。
 fn close_on_click(hwnd: HWND) -> bool {
     // SAFETY: 只读查询本窗口的用户数据槽。
-    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 }
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) & FLAG_CLOSE_ON_CLICK != 0 }
+}
+
+/// 这个窗口的底色是不是棋盘格。默认（读不到标志）按纯黑处理。
+fn checker_backdrop(hwnd: HWND) -> bool {
+    // SAFETY: 只读查询本窗口的用户数据槽。
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) & FLAG_CHECKER_BACKDROP != 0 }
 }
 
 /// 窗口过程。
@@ -903,12 +993,43 @@ unsafe fn paint(hwnd: HWND) {
         return;
     }
 
-    // SAFETY: hdc 来自 BeginPaint，仅在本次绘制期间有效。
-    unsafe { draw_checkerboard(hwnd, hdc) };
+    // 底色只在"窗口已出现、画面还没画上来"这段空档里可见：
+    // 诊断入口画棋盘格做几何自检，正式壁纸/屏保画纯黑，露出来也不刺眼。
+    if checker_backdrop(hwnd) {
+        // SAFETY: hdc 来自 BeginPaint，仅在本次绘制期间有效。
+        unsafe { draw_checkerboard(hwnd, hdc) };
+    } else {
+        // SAFETY: 同上。
+        unsafe { fill_black(hwnd, hdc) };
+    }
 
     // SAFETY: 与上面的 BeginPaint 配对。
     unsafe {
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// 把客户区填成纯黑。
+///
+/// 比铺满棋盘格便宜得多（一次 `FillRect` 对几百次），而这段空档本身只有几百
+/// 毫秒——不值得为它算格子。选黑而不是白：屏保/壁纸都是全屏画面，黑场过渡
+/// 最接近"还没开始"的自然观感。
+unsafe fn fill_black(hwnd: HWND, hdc: HDC) {
+    let mut client = RECT::default();
+    // SAFETY: hwnd 有效，client 是栈变量。
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+        return;
+    }
+    if client.right <= client.left || client.bottom <= client.top {
+        return;
+    }
+
+    // SAFETY: GetStockObject 返回的库存对象不需要（也不能）释放；
+    // rect 是合法矩形，正好等于客户区。
+    unsafe {
+        let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+        SetDCBrushColor(hdc, rgb(0, 0, 0));
+        FillRect(hdc, &client, brush);
     }
 }
 
@@ -1129,5 +1250,23 @@ mod tests {
         assert!(WindowMode::Windowed.label().contains("窗口"));
         assert!(WindowMode::Fullscreen.is_fullscreen());
         assert!(!WindowMode::Windowed.is_fullscreen());
+    }
+
+    #[test]
+    fn 默认底色是纯黑而不是棋盘格() {
+        // 默认值决定了"新入口忘了设 backdrop"时的观感：黑一下不刺眼，
+        // 铺一屏棋盘格则是明显的 bug 观感。这条把安全默认钉住。
+        assert_eq!(Backdrop::default(), Backdrop::Black);
+        assert_eq!(WindowConfig::default().backdrop, Backdrop::Black);
+    }
+
+    #[test]
+    fn 用户数据槽的两个标志位不重叠() {
+        // 同一个 isize 槽位既存"点击关闭"又存"底色"，位一旦撞上就是
+        // 两者互相误判——这里钉住它们的独立性。
+        // 各自必须是**单个**位：用 count_ones 而不是 `> 0`，既避开
+        // clippy 的"常量断言"告警，也顺带钉住"一个标志只占一位"。
+        assert_eq!(FLAG_CLOSE_ON_CLICK.count_ones(), 1);
+        assert_eq!(FLAG_CHECKER_BACKDROP.count_ones(), 1);
     }
 }

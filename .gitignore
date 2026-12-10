@@ -1,6 +1,9 @@
 # Rust 构建产物
 /target
 
+# 打包出来的便携目录（scripts/package.sh 的产物，含 117MB 的 mpv）
+/dist
+
 # 可执行文件（Windows / Unix）
 *.exe
 *.pdb

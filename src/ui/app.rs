@@ -36,6 +36,7 @@ use eframe::egui;
 
 use crate::platform::windows::desktop;
 use crate::platform::windows::desktop_wallpaper::same_path;
+use crate::platform::windows::screensaver_settings::{self as scr};
 use crate::platform::windows::thumbnail::{self, Thumbnail};
 use crate::wallpaper::library::{
     list_directory, scan_folders, DirListing, LibraryItem, ScanOutcome,
@@ -208,6 +209,39 @@ pub struct WallpaperApp {
     scroll_to_slideshow: bool,
     /// 需要让用户看到的提示。成功和错误分开，配色不同。
     notice: Option<Notice>,
+    /// 屏幕保护那块面板的状态（读的是系统注册表，不归壁纸管理器管）。
+    screensaver: ScreenSaverPanel,
+}
+
+/// 「屏幕保护」面板的界面状态。
+///
+/// 刻意不把这几项存进 `config.json`：它们**本来就是系统设置**，authority 在
+/// 注册表里。存一份副本只会多出一条"配置里说 5 分钟、系统里其实是 10 分钟"
+/// 的分叉。所以每次进面板读一次，改完再回读一次。
+#[derive(Default)]
+struct ScreenSaverPanel {
+    /// 最近一次读到的系统现状。`None` = 还没读到（或读失败）。
+    snapshot: Option<scr::Snapshot>,
+    /// 上一次操作失败的原因，直接显示在面板里。
+    error: Option<String>,
+    /// 是否已经尝试过读取。避免每帧重试同一个失败。
+    loaded: bool,
+}
+
+/// 屏幕保护面板上的一次操作。
+///
+/// 和 [`Action`] 分开：那些动作都要写壁纸管理器（可能要拿锁、可能慢），
+/// 这些都只碰注册表，立刻就能完成，不需要排队。
+#[derive(Clone)]
+enum ScrAction {
+    /// 把自己装成系统屏保。
+    Install,
+    /// 从系统里移除。
+    Uninstall,
+    /// 重新读一遍系统现状。
+    Reload,
+    /// 打开 Windows 自带的屏保设置对话框（等待时间、恢复登录在那里改）。
+    OpenSystemDialog,
 }
 
 /// 左栏与中栏的浏览状态。
@@ -433,6 +467,7 @@ impl WallpaperApp {
             thumbs: ThumbCache::new(&cc.egui_ctx, 2),
             scroll_to_slideshow: false,
             notice,
+            screensaver: ScreenSaverPanel::default(),
         };
 
         // 启动时可能已经恢复了一张壁纸：先把它的预览取上，界面一打开就有内容，
@@ -1895,6 +1930,15 @@ impl WallpaperApp {
                 ui.add_space(4.0);
                 self.slideshow_section(ui, &view.slideshow, actions);
 
+                // ── 屏幕保护 ──
+                //
+                // 放在轮播下面：屏保放的正是轮播清单里的东西，顺序上先有内容、
+                // 再有"空闲时把它铺满整屏"这个开关。
+                ui.add_space(16.0);
+                ui.label(egui::RichText::new("屏幕保护").size(11.0).color(TEXT_WEAK));
+                ui.add_space(4.0);
+                self.screensaver_section(ui);
+
                 ui.add_space(10.0);
             });
     }
@@ -2247,6 +2291,257 @@ impl WallpaperApp {
         }
         if add {
             actions.push(Action::AddSlideshowImages);
+        }
+    }
+
+    /// 「屏幕保护」面板：把「用哪个 .scr、空闲多久启动、恢复时是否登录」
+    /// 直接写进系统，改的是控制面板那个对话框的同一组值。
+    ///
+    /// 为什么不自己存一份配置：这几项**本来就是系统设置**，权威在注册表。
+    /// 存副本只会多出"配置里说 5 分钟、系统里其实是 10 分钟"这种分叉。
+    fn screensaver_section(&mut self, ui: &mut egui::Ui) {
+        // 第一次画这块才去读注册表。之后只在操作后重读，不是每帧读。
+        if !self.screensaver.loaded {
+            self.run_scr_action(ScrAction::Reload);
+        }
+
+        let Some(snapshot) = self.screensaver.snapshot.clone() else {
+            if let Some(error) = &self.screensaver.error {
+                ui.label(
+                    egui::RichText::new(format!("读不到系统屏保设置：{error}"))
+                        .size(11.0)
+                        .color(NOTICE_ERR_TEXT),
+                );
+                if ui.button("重试").clicked() {
+                    self.run_scr_action(ScrAction::Reload);
+                }
+            }
+            return;
+        };
+
+        let settings = snapshot.settings.clone();
+        let locked = snapshot.locked;
+        let installed = settings.program.as_deref().is_some_and(scr::is_installed);
+        let minutes = scr::minutes_of(settings.timeout_secs);
+        // 操作先攒在局部变量里，画完再执行：闭包里同时可变借用
+        // `self.screensaver` 和读 `self.thumbs` 会撞车。
+        let error = self.screensaver.error.clone();
+        let mut action: Option<ScrAction> = None;
+
+        egui::Frame::new()
+            .fill(CARD_BG)
+            .corner_radius(egui::CornerRadius::same(10))
+            .stroke(egui::Stroke::new(1.0, BORDER))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                // ── 标题 + 装没装 ──
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("屏幕保护")
+                            .size(13.0)
+                            .color(TEXT_MAIN)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (text, color) = if installed {
+                            ("● 已装到系统", TEXT_SUB)
+                        } else {
+                            ("○ 未安装", TEXT_WEAK)
+                        };
+                        ui.label(egui::RichText::new(text).size(11.0).color(color));
+                    });
+                });
+
+                match (&settings.program, installed) {
+                    (Some(path), true) => {
+                        let full = path.display().to_string();
+                        ui.label(
+                            egui::RichText::new(ellipsize(&full, 52))
+                                .size(10.5)
+                                .color(TEXT_WEAK),
+                        )
+                        .on_hover_text(full);
+                    }
+                    (Some(path), false) => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "注册表指着的 {} 已经不见了，重新装一次就好。",
+                                ellipsize(&path.display().to_string(), 40)
+                            ))
+                            .size(10.5)
+                            .color(NOTICE_ERR_TEXT),
+                        );
+                    }
+                    (None, _) => {
+                        ui.label(
+                            egui::RichText::new(
+                                "装到系统之后，空闲到点会自动全屏播放当前轮播清单；\
+                                 视频静音，动一下鼠标或按任意键退出。",
+                            )
+                            .size(10.5)
+                            .color(TEXT_WEAK),
+                        );
+                    }
+                }
+
+                ui.separator();
+
+                // ── 系统当前状态（只读）──
+                // 等待时间和「恢复时是否登录」由 Windows 自带的屏保对话框管，
+                // 这里只显示现状：两条设置各存一份，迟早会分叉。
+                let timeout = if minutes == 0 {
+                    "从不自动启动".to_string()
+                } else {
+                    format!("空闲 {minutes} 分钟后启动")
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "系统当前：{timeout} · {}",
+                        if settings.secure {
+                            "恢复时要求登录"
+                        } else {
+                            "恢复时直接回到桌面"
+                        }
+                    ))
+                    .size(12.0)
+                    .color(TEXT_SUB),
+                );
+                if minutes == 0 {
+                    ui.label(
+                        egui::RichText::new(
+                            "等待时间是 0，装了也不会启动——先去系统设置里把「等待」调大。",
+                        )
+                        .size(10.5)
+                        .color(NOTICE_ERR_TEXT),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "这两项用 Windows 自带的屏保设置，这里只负责把本程序装进去。",
+                    )
+                    .size(10.5)
+                    .color(TEXT_WEAK),
+                );
+
+                ui.separator();
+
+                // ── 操作 ──
+                ui.horizontal_wrapped(|ui| {
+                    let install_label = if installed {
+                        "重新安装"
+                    } else {
+                        "装到系统"
+                    };
+                    if ui
+                        .add_enabled(
+                            !locked.program,
+                            egui::Button::new(egui::RichText::new(install_label).size(12.0))
+                                .min_size(egui::vec2(104.0, 28.0)),
+                        )
+                        .on_hover_text("在程序旁边补一个 .scr，并把它设成系统当前屏保")
+                        .clicked()
+                    {
+                        action = Some(ScrAction::Install);
+                    }
+                    if installed
+                        && ui
+                            .add_sized(
+                                [96.0, 28.0],
+                                egui::Button::new(egui::RichText::new("从系统移除").size(12.0)),
+                            )
+                            .on_hover_text("清掉 SCRNSAVE.EXE 并关掉屏保开关，等待时间保留")
+                            .clicked()
+                    {
+                        action = Some(ScrAction::Uninstall);
+                    }
+                    if ui
+                        .add_sized(
+                            [140.0, 28.0],
+                            egui::Button::new(egui::RichText::new("Windows 屏保设置").size(12.0)),
+                        )
+                        .on_hover_text(
+                            "打开系统自带的屏保对话框：等待时间、恢复时登录、预览都在那里",
+                        )
+                        .clicked()
+                    {
+                        action = Some(ScrAction::OpenSystemDialog);
+                    }
+                    if ui
+                        .add_sized(
+                            [64.0, 28.0],
+                            egui::Button::new(egui::RichText::new("刷新").size(12.0)),
+                        )
+                        .on_hover_text("在系统对话框里改过之后，点这里同步回来")
+                        .clicked()
+                    {
+                        action = Some(ScrAction::Reload);
+                    }
+                });
+
+                if locked.program || locked.active {
+                    ui.label(
+                        egui::RichText::new("屏保程序或开关由组策略管理，这里装了也不会生效。")
+                            .size(10.5)
+                            .color(NOTICE_ERR_TEXT),
+                    );
+                }
+
+                if let Some(error) = &error {
+                    ui.label(
+                        egui::RichText::new(format!("刚才那步没成功：{error}"))
+                            .size(10.5)
+                            .color(NOTICE_ERR_TEXT),
+                    );
+                }
+
+                ui.label(
+                    egui::RichText::new(
+                        "到点没启动？先看上面的等待时间是不是 0，再看 设置 → 系统 → 电源 里\
+                         「关闭屏幕」的时间——屏幕先睡过去，屏保就没机会出来。",
+                    )
+                    .size(10.5)
+                    .color(TEXT_WEAK),
+                );
+            });
+
+        if let Some(action) = action {
+            self.run_scr_action(action);
+        }
+    }
+
+    /// 执行一次屏保设置操作，并把结果（或失败原因）写回面板状态。
+    ///
+    /// 一律以**回读**为结果：被组策略拦下、被系统夹到合法范围之后，界面显示
+    /// 的应该是我真实做到的那一步，而不是我请求的那一步。
+    fn run_scr_action(&mut self, action: ScrAction) {
+        // 打开系统对话框不改变任何状态：送用户过去就够了，回来点「刷新」同步。
+        if matches!(action, ScrAction::OpenSystemDialog) {
+            self.screensaver.error = scr::open_system_dialog()
+                .err()
+                .map(|err| format!("{err:#}"));
+            return;
+        }
+
+        let result = match action {
+            ScrAction::Install => scr::install(),
+            ScrAction::Uninstall => scr::uninstall(),
+            ScrAction::Reload => scr::read(),
+            ScrAction::OpenSystemDialog => unreachable!("上面已经提前返回"),
+        };
+
+        self.screensaver.loaded = true;
+        match result {
+            Ok(snapshot) => {
+                self.screensaver.snapshot = Some(snapshot);
+                self.screensaver.error = None;
+            }
+            Err(err) => {
+                // 保留上一次的快照：一次读失败不该让整块面板空掉。
+                self.screensaver.error = Some(format!("{err:#}"));
+            }
         }
     }
 

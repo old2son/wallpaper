@@ -55,6 +55,9 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct2D_Common",
     # GENERIC_READ：WIC 的 CreateDecoderFromFilename 需要一个访问权限参数
     "Win32_Storage_FileSystem",
+    # 注册表：屏保的四个设置项里，`SCRNSAVE.EXE` 和 `ScreenSaverIsSecure`
+    # 没有任何 SystemParametersInfo 动作可以写，只能走 HKCU\Control Panel\Desktop
+    "Win32_System_Registry",
 ] }
 
 # 配置文件序列化

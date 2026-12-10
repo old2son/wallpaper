@@ -391,6 +391,37 @@ impl MpvProcessPlayer {
         }
     }
 
+    /// 等到 mpv 真的能出画：视频输出就绪、且已经解出第一帧。
+    ///
+    /// 只用于**启动时**决定宿主窗口何时露脸。判据是两个属性而不是"进程活着"：
+    /// `--wid` 模式下 mpv 可能已经起来几百毫秒而窗口里还什么都没有，这时让窗口
+    /// 显示出来就是一片黑。
+    ///
+    /// - `vo-configured`：视频输出是否已就绪（能把画面画进那个子窗口）；
+    /// - `video-params/w`：当前帧的宽度，为 0 说明还没有解出帧。
+    ///
+    /// 超时返回错误，调用方按"照常显示"降级——卡着不显示比黑一帧糟得多。
+    pub fn wait_first_frame(&mut self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let vo_ready = matches!(self.query_property("vo-configured"), Ok(Value::Bool(true)));
+            let sized = matches!(
+                self.query_property("video-params/w"),
+                Ok(Value::Number(width)) if width.as_i64().unwrap_or(0) > 0
+            );
+            if vo_ready && sized {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "mpv 在 {timeout:?} 内没有吐出第一帧\
+                     （视频输出就绪={vo_ready}，已解出帧={sized}）"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
     /// mpv 的进程号，用于在任务管理器里定位这个实例。
     pub fn pid(&self) -> u32 {
         self.child.id()
@@ -690,6 +721,13 @@ fn build_args(
         "--no-window-dragging".to_string(),
         // 不接管键盘：桌面层的按键应该留给别的程序，接管了会吞掉输入。
         "--no-input-default-bindings".to_string(),
+        // ── 别阻止系统空闲 ──
+        // mpv **默认 `stop-screensaver=yes`**：播放期间它持续持有
+        // `SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)`，
+        // 系统因此永远不认为"屏幕闲着"——**屏保永远不会触发，显示器也不会休眠**。
+        // 对一次性播放器这是合理默认（看电影时别黑屏），但动态壁纸是**永远在播**
+        // 的，等于把这个副作用无限放大。这样写死成 no，空闲判定重新交还系统。
+        "--stop-screensaver=no".to_string(),
         format!("--input-ipc-server=\\\\.\\pipe\\{pipe_name}"),
         // 不要自动加载同名字幕。
         "--no-sub-auto".to_string(),
@@ -851,6 +889,8 @@ mod tests {
             "--no-osc",
             "--no-border",
             "--no-input-default-bindings",
+            // 少了这条，播放期间系统永远判定"屏幕在用"，屏保根本不会触发。
+            "--stop-screensaver=no",
         ] {
             assert!(args.iter().any(|a| a == required), "缺少参数 {required}");
         }
