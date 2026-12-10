@@ -52,10 +52,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
     GetMessageW, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON, MSG,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WNDCLASS_STYLES,
+    PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HCURSOR,
+    HICON, HWND_TOPMOST, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WNDCLASS_STYLES,
 };
 
 /// 窗口类名。注册一次，之后同一进程内所有宿主窗口共用。
@@ -190,6 +191,12 @@ pub struct WindowConfig {
     /// 用户面对一个盖住桌面的窗口会无处下手。但自动化自检和正式壁纸不能
     /// 这样——鼠标恰好划过就把壁纸关掉是不可接受的。
     pub close_on_click: bool,
+    /// 创建后是否压到所有窗口之上（`HWND_TOPMOST`）。
+    ///
+    /// 屏保必须开：普通全屏窗口盖不住任务栏和置顶的悬浮窗，而屏保的定义
+    /// 就是"用户离开后整个屏幕只剩画面"。壁纸和调试窗口都不开——桌面壁纸
+    /// 本来就该待在图标下面，抢占 Z 序会挡住正常操作。
+    pub topmost: bool,
 }
 
 impl Default for WindowConfig {
@@ -200,6 +207,7 @@ impl Default for WindowConfig {
             mount: None,
             content: None,
             close_on_click: true,
+            topmost: false,
         }
     }
 }
@@ -307,6 +315,24 @@ impl HostWindow {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
+
+        // 屏保要压住任务栏和一切置顶窗口。`SWP_SHOWWINDOW` 顺带把窗口显示出来，
+        // 所以放在 ShowWindow 之后、UpdateWindow 之前：先到最高层，再画第一帧。
+        if config.topmost {
+            // SAFETY: hwnd 刚创建成功；不移动、不改尺寸，只换 Z 序。
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+
         // UpdateWindow 强制立刻走一次 WM_PAINT，这样窗口一出现就是画好的，
         // 不会先闪一下未绘制的内容。也让后面的像素自检能马上读到颜色。
         unsafe {

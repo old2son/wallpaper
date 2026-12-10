@@ -26,6 +26,19 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::model::WallpaperFit;
+use super::slideshow::Transition;
+
+/// 一次过渡：演什么效果、演多久。
+///
+/// 拆成结构体而不是两个 `Option`，是为了让"有效果但没有时长"这种状态根本
+/// 构造不出来——时长单独给的话，调用方总有机会只填一个。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fade {
+    /// 效果。`Transition::None` 不该出现在这里，调用方用 `Option<Fade>` 表达"不演"。
+    pub effect: Transition,
+    /// 整段时长。
+    pub duration: Duration,
+}
 
 /// 一条播放命令。
 ///
@@ -41,13 +54,13 @@ pub enum PlayerCommand {
     SetMuted(bool),
     /// 换一张壁纸（复用同一个窗口，不重建、不重挂）。
     ///
-    /// `fade` 是交叉溶解的时长：`Some` 时新旧两张在壁纸层内混合过渡，
-    /// `None` 时直接换。视频目标忽略这个字段（mpv 播的内容我们插不进去手）。
+    /// `fade` 有值就演一段过渡，`None` 直接换。图片在壁纸层内自绘混合；
+    /// 视频目标会先定格成截图再演（像素在 mpv 里，拿不到就只能定格）。
     Load {
         /// 目标文件（图片走自绘渲染器，视频/动图走 mpv）。
         path: PathBuf,
-        /// 溶解时长；`None` = 直接切换。
-        fade: Option<Duration>,
+        /// 过渡效果与时长；`None` = 直接切换。
+        fade: Option<Fade>,
     },
     /// 改画面契合度。只是几个运行时属性，不重新 load。
     SetFit(WallpaperFit),
@@ -63,9 +76,12 @@ impl PlayerCommand {
             Self::SetVolume(volume) => format!("音量={volume}"),
             Self::SetMuted(muted) => format!("静音={muted}"),
             Self::Load { path, fade } => match fade {
-                Some(duration) => {
-                    format!("切换={}（溶解 {}ms）", path.display(), duration.as_millis())
-                }
+                Some(fade) => format!(
+                    "切换={}（{} {}ms）",
+                    path.display(),
+                    fade.effect.label(),
+                    fade.duration.as_millis()
+                ),
                 None => format!("切换={}", path.display()),
             },
             Self::SetFit(fit) => format!("铺法={}", fit.label()),
@@ -83,7 +99,10 @@ mod tests {
         // 编译期就要求它，但运行时跑一遍能同时确认克隆后内容一致。
         let command = PlayerCommand::Load {
             path: PathBuf::from(r"D:\v\a.mp4"),
-            fade: Some(Duration::from_millis(500)),
+            fade: Some(Fade {
+                effect: Transition::Fade,
+                duration: Duration::from_millis(500),
+            }),
         };
         let copy = command.clone();
         let handle = std::thread::spawn(move || copy);
@@ -96,7 +115,10 @@ mod tests {
         // 切视频时如果日志只写"切换"，出问题根本不知道切到了哪个文件。
         let label = PlayerCommand::Load {
             path: PathBuf::from(r"D:\videos\clip.mp4"),
-            fade: Some(Duration::from_millis(500)),
+            fade: Some(Fade {
+                effect: Transition::Slide,
+                duration: Duration::from_millis(500),
+            }),
         }
         .label();
         assert!(label.contains("clip.mp4"), "实际是：{label}");

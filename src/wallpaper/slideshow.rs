@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use super::command::Fade;
 use super::model::classify;
 use super::service::Service;
 
@@ -51,40 +52,58 @@ const TICK: Duration = Duration::from_millis(300);
 
 /// 切换时的过渡效果。
 ///
-/// 只剩一种效果：**淡化**（交叉溶解）。它在**壁纸层内部**完成——宿主窗口不换、
-/// 不销毁，同一个交换链里把新旧两张图叠在一起按不透明度混合
-/// （实现见 [`crate::platform::windows::image_view::ImageView`]）。
+/// 全部在**壁纸层内部**完成：宿主窗口不换、不销毁，同一个交换链里把新旧两张图
+/// 按效果摆好再呈现（实现见 [`crate::platform::windows::image_view::Effect`]）。
 ///
-/// 这一点是踩坑踩出来的：早期版本是在 `Progman` 顶上盖一块分层窗口做淡入，
+/// 这一点是踩坑踩出来的：更早的版本是在 `Progman` 顶上盖一块分层窗口做淡入，
 /// 盖住的是"整个桌面"，所以图标跟着一起变淡；遮罩撤掉那一刻下层还没准备好，
 /// 又像"切换完桌面刷了一下"。壁纸层在图标**下面**，只有在那一层里自己画，
-/// 才能做到"图片淡、图标不动、收尾不闪"。
+/// 才能做到"画面在动、图标不动、收尾不闪"。
 ///
-/// 为什么把滑动 / 圆形展开 / 窗帘 / 百叶那些删掉：它们靠"逐帧把可见区域的
-/// 像素写成不透明"实现，边缘是二值硬边（分层窗口做不了羽化），实际观感像
-/// PPT 切换，和"整屏静止画面"这种素材不搭。淡化是唯一一种看起来像"画面自己
-/// 在变"的过渡。
+/// 几何效果（滑动 / 上滑 / 中心展开 / 窗帘）在遮罩方案里做过一版又删了：那时
+/// 只能靠"逐帧把可见区域写成不透明"模拟，边缘是二值硬边、像 PPT 切换。
+/// 现在绘制发生在壁纸层内部，裁剪和平移都是绘制参数，边缘天然干净，所以重新
+/// 加了回来。
 ///
 /// 只有"轮播自动换图"走过渡；手动设壁纸和「立即切换一张」永远是瞬时的——
 /// 那两种是用户主动操作，等半秒才看到结果是纯粹的迟钝感。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Transition {
-    /// 直接切换（系统默认行为）。
+    /// 直接切换。
     #[default]
     None,
-    /// 淡化：新图的不透明度从 0 推到 255，旧壁纸从底下透出来。
+    /// 交叉溶解：旧图淡出、新图淡入。
     Fade,
+    /// 滑动：新图从右侧推入，旧图被挤出左边。
+    Slide,
+    /// 上滑：新图从下方推入。
+    Up,
+    /// 中心展开：新图从画面中心向四周扩张。
+    Center,
+    /// 窗帘：旧图从中缝向两侧分开。
+    Curtain,
 }
 
 impl Transition {
     /// 全部可选效果，界面按这个顺序排（也是配置里允许的取值）。
-    pub const ALL: [Transition; 2] = [Transition::None, Transition::Fade];
+    pub const ALL: [Transition; 6] = [
+        Transition::None,
+        Transition::Fade,
+        Transition::Slide,
+        Transition::Up,
+        Transition::Center,
+        Transition::Curtain,
+    ];
 
     /// 给人看的名字。
     pub fn label(self) -> &'static str {
         match self {
             Transition::None => "关闭",
             Transition::Fade => "淡化",
+            Transition::Slide => "滑动",
+            Transition::Up => "上滑",
+            Transition::Center => "中心展开",
+            Transition::Curtain => "窗帘",
         }
     }
 
@@ -96,6 +115,10 @@ impl Transition {
         match self {
             Transition::None => "none",
             Transition::Fade => "fade",
+            Transition::Slide => "slide",
+            Transition::Up => "up",
+            Transition::Center => "center",
+            Transition::Curtain => "curtain",
         }
     }
 
@@ -104,8 +127,15 @@ impl Transition {
             "none" => Some(Transition::None),
             // `dissolve` / `crossfade` 是历史别名，读回来仍认。
             "fade" | "dissolve" | "crossfade" => Some(Transition::Fade),
-            // `slide` / `up` / `center` / `curtain` / `blinds` 已被删除，落到
-            // `None` 而不是偷偷换成淡化：否则用户重启后会以为自己的设置被改了。
+            // 这几个 key 在遮罩方案里用过、后来一度删掉，现在换了实现重新支持，
+            // 所以老配置里残留的值能直接生效，不用用户重选。
+            "slide" => Some(Transition::Slide),
+            // `up` 是当年的名字，`slide_up` 只是自己手改配置时的习惯写法。
+            "up" | "slide_up" => Some(Transition::Up),
+            "center" | "reveal" => Some(Transition::Center),
+            "curtain" => Some(Transition::Curtain),
+            // 只删过 `blinds`（百叶）：十几个细条在整屏图上看着像干扰纹，
+            // 没必要再加回来。未知值一律落 `None`，不偷偷换成别的效果。
             _ => None,
         }
     }
@@ -197,17 +227,18 @@ impl Slideshow {
         self
     }
 
-    /// 过渡时长；关闭过渡时为 `None`。
+    /// 这次过渡演什么、演多久；关闭过渡时为 `None`。
     ///
-    /// 整段时长：新图从全透明到完全不透明就是全部动作，淡满即结束，
-    /// 没有"再收回去"的第二段。
-    pub fn transition_duration(&self) -> Option<Duration> {
+    /// 时长在这里夹到合法区间：配置是手改得动的，`transition_ms: 50000` 会让
+    /// 轮播线程在"过渡"里一卡一分钟，界面上什么都动不了。
+    pub fn fade(&self) -> Option<Fade> {
+        let duration = Duration::from_millis(
+            self.transition_ms
+                .clamp(MIN_TRANSITION_MS, MAX_TRANSITION_MS) as u64,
+        );
         match self.transition {
             Transition::None => None,
-            Transition::Fade => Some(Duration::from_millis(
-                self.transition_ms
-                    .clamp(MIN_TRANSITION_MS, MAX_TRANSITION_MS) as u64,
-            )),
+            effect => Some(Fade { effect, duration }),
         }
     }
 
@@ -488,7 +519,7 @@ fn advance(service: &Service, settings: &Slideshow, cursor: &mut Option<usize>, 
     // 这里只传"淡多久"，不参与任何绘制——上一版是先在顶层盖一层遮罩、
     // 再换图、再撤遮罩，用户看到的是整个屏幕（连同图标）一起变淡，
     // 而且撤遮罩那一刻下层还没准备好，看起来像桌面刷新了一下。
-    let fade = settings.transition_duration();
+    let fade = settings.fade();
 
     // 唯一会阻塞的一段：`apply_wallpaper` 内部要等宿主窗口、mpv 或解码器就绪。
     // 这段在后台线程里，界面读的是快照，不会卡。
@@ -668,7 +699,7 @@ mod tests {
         // 第一次运行就不该有额外动作：默认直接切换。
         let settings = Slideshow::default();
         assert_eq!(settings.transition, Transition::None);
-        assert!(settings.transition_duration().is_none());
+        assert!(settings.fade().is_none());
     }
 
     #[test]
@@ -697,11 +728,9 @@ mod tests {
             transition_ms: 350,
             ..Slideshow::default()
         };
-        assert_eq!(
-            settings.transition_duration(),
-            Some(Duration::from_millis(350)),
-            "关闭过渡时才没有时长"
-        );
+        let fade = settings.fade().expect("开启过渡就要给出完整参数");
+        assert_eq!(fade.effect, Transition::Fade);
+        assert_eq!(fade.duration, Duration::from_millis(350));
     }
 
     #[test]
@@ -733,33 +762,55 @@ mod tests {
     }
 
     #[test]
-    fn 只有淡化有时长() {
-        // 「关闭」必须给不出时长，淡化必须给得出：轮播就是靠这个 `Option`
-        // 决定"要不要开过渡层"，多一个能给出时长的效果就多一条要测的路径。
+    fn 只有关闭给不出过渡参数() {
+        // 「关闭」必须给不出 `Fade`：轮播就是靠 `Option` 决定"要不要演"。
+        // 其余每一个效果都必须给得出，否则界面上选了却不生效。
         for effect in Transition::ALL {
             let settings = Slideshow {
                 transition: effect,
                 transition_ms: 250,
                 ..Slideshow::default()
             };
-            let duration = settings.transition_duration();
-            match effect {
-                Transition::None => assert!(duration.is_none(), "关闭时不该有时长"),
-                Transition::Fade => assert_eq!(
-                    duration,
-                    Some(Duration::from_millis(250)),
-                    "淡化要按设置的时长走"
-                ),
+            match settings.fade() {
+                None => assert_eq!(effect, Transition::None, "只有「关闭」可以没有过渡"),
+                Some(fade) => {
+                    assert_eq!(fade.effect, effect, "效果要原样带出去");
+                    assert_eq!(fade.duration, Duration::from_millis(250));
+                }
             }
         }
     }
 
     #[test]
-    fn 已删除的过渡名退回关闭() {
-        // 上一版配置里可能还留着 `slide` / `curtain` 这些名字。删掉效果之后
-        // 必须安静地退成「关闭」，不能报错（那会连间隔和清单一起丢），
+    fn 旧配置里的过渡名仍然认得() {
+        // `slide` / `up` / `center` / `curtain` 都在遮罩方案里用过、一度删掉，
+        // 现在换了实现重新支持。老配置里残留的值要直接生效，不能让用户
+        // 打开程序发现自己的设置变成了「关闭」。
+        for (key, expected) in [
+            ("slide", Transition::Slide),
+            ("up", Transition::Up),
+            ("slide_up", Transition::Up),
+            ("center", Transition::Center),
+            ("reveal", Transition::Center),
+            ("curtain", Transition::Curtain),
+        ] {
+            let json = format!(r#"{{"enabled":true,"transition":"{key}"}}"#);
+            let settings: Slideshow = serde_json::from_str(&json).expect("旧配置要能读");
+            assert_eq!(
+                settings.transition,
+                expected,
+                "{key} 应读成 {}",
+                expected.label()
+            );
+        }
+    }
+
+    #[test]
+    fn 未知的过渡名退回关闭() {
+        // 手改错一个词不能让整份配置解析失败（那会连间隔和清单一起丢），
         // 也不能偷偷换成一个"差不多的"效果（用户会以为设置被改了）。
-        for gone in ["slide", "up", "center", "curtain", "blinds"] {
+        // `blinds` 是唯一真删掉的：十几条细纹在整屏图上像干扰纹。
+        for gone in ["blinds", "crossfade_xyz", ""] {
             let json = format!(r#"{{"enabled":true,"transition":"{gone}"}}"#);
             let settings: Slideshow = serde_json::from_str(&json).expect("旧配置要能读");
             assert_eq!(settings.transition, Transition::None, "{gone} 应退回关闭");

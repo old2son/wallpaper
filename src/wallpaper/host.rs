@@ -45,12 +45,13 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use crate::platform::windows::image_view::ImageView;
+use crate::platform::windows::image_view::{Effect, ImageView};
 use crate::platform::windows::mount::MountReport;
 use crate::platform::windows::window::{self, HostInfo, HostWindow, WindowConfig, WindowContent};
-use crate::wallpaper::command::PlayerCommand;
+use crate::wallpaper::command::{Fade, PlayerCommand};
 use crate::wallpaper::model::{classify, VideoSource, WallpaperFit, WallpaperKind};
 use crate::wallpaper::player::{MpvProcessPlayer, Player, PlayerOptions};
+use crate::wallpaper::slideshow::Transition;
 
 /// 等待宿主线程报告窗口就绪的上限。
 ///
@@ -406,7 +407,7 @@ struct Renderers {
     /// 当前契合度。换渲染器时用它初始化新渲染器，免得新窗口用默认值。
     fit: WallpaperFit,
     /// 本次换图的溶解时长，由命令带进来，`load` 时读取。
-    fade: Option<Duration>,
+    fade: Option<Fade>,
     /// 宿主窗口句柄：重建 mpv 或新建图片渲染器都要它。
     hwnd: isize,
     /// 播放参数（音量的初值等）：mpv 重启时按它下发。
@@ -467,7 +468,7 @@ impl Renderers {
 
         match self.fade {
             None => self.cut(path, kind),
-            Some(duration) => match self.dissolve(path, kind, duration) {
+            Some(fade) => match self.dissolve(path, kind, fade) {
                 Ok(()) => Ok(()),
                 Err(err) => {
                     log::warn!("过渡没做成，改为直接切换：{err:#}");
@@ -509,7 +510,7 @@ impl Renderers {
     ///
     /// 第 4 步的衔接是"同一帧"：图片层最后画的是 mpv 的首帧截图，撤走图片层
     /// 露出来的正是那一帧，所以看不到跳变。
-    fn dissolve(&mut self, path: &Path, kind: WallpaperKind, duration: Duration) -> Result<()> {
+    fn dissolve(&mut self, path: &Path, kind: WallpaperKind, fade: Fade) -> Result<()> {
         // ① 定格旧画面。`still` 是我们临时截出来的旧视频帧，用完要删。
         let still = self.freeze()?;
 
@@ -529,7 +530,7 @@ impl Renderers {
 
         // ③ 溶解。图片层此刻一定在（`freeze` 保证），直接画。
         let result = match self.image.as_mut() {
-            Some(view) => view.show(&target, Some(duration)),
+            Some(view) => view.show(&target, Some((effect_of(fade.effect), fade.duration))),
             None => Err(anyhow::anyhow!("图片层还没就绪，跳过过渡")),
         };
 
@@ -666,7 +667,7 @@ impl Renderers {
         }
 
         match self.image.as_mut() {
-            Some(view) => view.show(path, self.fade),
+            Some(view) => view.show(path, self.fade.map(into_view)),
             // 第一次换成图片：建渲染器。这一张不淡——没有"上一张"可以溶解。
             None => {
                 self.image = Some(ImageView::new(self.hwnd, path, self.fit)?);
@@ -747,6 +748,28 @@ fn remove_temp(file: Option<&Path>) {
             log::debug!("临时截图暂时删不掉，留给系统清理：{}", file.display());
         }
     }
+}
+
+/// 配置里的过渡效果 → 渲染器认得的画法。
+///
+/// 两边刻意用两套类型：`Transition` 要能被序列化进配置文件、要能在界面上显示
+/// 中文名；`Effect` 只描述"怎么画"。中间这一层映射是唯一的耦合点，
+/// 以后加效果漏了这里，编译会直接报"match 不完整"。
+fn effect_of(transition: Transition) -> Effect {
+    match transition {
+        // `None` 不该走到这里（调用方用 `Option<Fade>` 表达"不演"），
+        // 真来了就按最保守的"只画新图"处理。
+        Transition::None | Transition::Fade => Effect::Fade,
+        Transition::Slide => Effect::Slide,
+        Transition::Up => Effect::Up,
+        Transition::Center => Effect::Reveal,
+        Transition::Curtain => Effect::Curtain,
+    }
+}
+
+/// `Fade` → 渲染器要的 `(效果, 时长)`。
+fn into_view(fade: Fade) -> (Effect, Duration) {
+    (effect_of(fade.effect), fade.duration)
 }
 
 /// 两个文件内容是否逐字节相同（任一缺失就当作不同）。

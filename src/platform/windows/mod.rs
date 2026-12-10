@@ -16,6 +16,7 @@
 //! - [`tray`]：托盘图标（界面关掉后程序靠它继续存活并接受操作）。
 //! - [`thumbnail`]：用系统 Shell 缩略图接口给界面取预览图（零新依赖）。
 //! - [`app_icon`]：程序封面，窗口图标与托盘图标共用同一张图。
+//! - [`screensaver`]：屏保要用的系统交互——隐藏光标、判定"用户回来了"。
 //!
 //! 探测与挂载刻意拆成两个模块：前者只能读，后者会改桌面。混在一起以后
 //! 没人敢保证 `probe` 子命令还是只读的。
@@ -33,6 +34,7 @@ pub mod dpi;
 pub mod image_view;
 pub mod job;
 pub mod mount;
+pub mod screensaver;
 pub mod single_instance;
 pub mod thumbnail;
 pub mod tray;

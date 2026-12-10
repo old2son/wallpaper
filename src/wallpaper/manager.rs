@@ -23,11 +23,10 @@
 //! 和视频壁纸的行为一致。这是刻意的取舍，不是漏洞。
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use super::command::PlayerCommand;
+use super::command::{Fade, PlayerCommand};
 use super::host::WallpaperHost;
 use super::model::{classify, is_supported_video, PlaybackState, WallpaperFit, WallpaperKind};
 use super::slideshow::Slideshow;
@@ -217,13 +216,9 @@ impl WallpaperManager {
     /// 区别只在记录里算图片还是算视频（界面按它显示"图片壁纸 / 视频壁纸"）。
     ///
     /// 返回值是这次按哪一类处理的，界面据此写提示文案。
-    /// `fade` 是交叉溶解的时长：轮播自动换图会传 `Some`，用户手动设壁纸
+    /// `fade` 是这次要演的过渡：轮播自动换图会传 `Some`，用户手动设壁纸
     /// 传 `None`——主动操作还等半秒才看到结果，只是迟钝。
-    pub fn apply_wallpaper(
-        &mut self,
-        path: &Path,
-        fade: Option<Duration>,
-    ) -> Result<WallpaperKind> {
+    pub fn apply_wallpaper(&mut self, path: &Path, fade: Option<Fade>) -> Result<WallpaperKind> {
         let kind = classify(path).ok_or_else(|| {
             anyhow::anyhow!(
                 "不支持的壁纸格式：{}\n图片：png / jpg / jpeg / bmp / tif / tiff / webp\n\
@@ -341,7 +336,7 @@ impl WallpaperManager {
         path: &Path,
         fit: WallpaperFit,
         kind: WallpaperKind,
-        fade: Option<Duration>,
+        fade: Option<Fade>,
     ) -> Result<()> {
         let current = match kind {
             WallpaperKind::Image => self.config.image_path.as_deref(),
@@ -578,6 +573,8 @@ impl WallpaperManager {
             // 正式壁纸绝不能因为一次鼠标点击就关掉。挂载成功后点击本来就落在
             // 图标层上，这条是给"挂载了但样式判定出意外"留的保险。
             close_on_click: false,
+            // 壁纸必须待在桌面图标**下面**：抢 Z 序会挡住图标和正常窗口。
+            topmost: false,
         };
 
         let host = WallpaperHost::start(window_config, fit)

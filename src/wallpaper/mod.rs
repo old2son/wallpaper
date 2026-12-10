@@ -16,10 +16,12 @@ pub mod library;
 pub mod manager;
 pub mod model;
 pub mod player;
+#[cfg(windows)]
+pub mod screensaver;
 pub mod service;
 pub mod slideshow;
 
-pub use command::PlayerCommand;
+pub use command::{Fade, PlayerCommand};
 #[cfg(windows)]
 pub use host::{VideoReport, WallpaperHost};
 pub use library::LibraryItem;

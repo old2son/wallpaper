@@ -51,7 +51,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateDevice, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Image,
+    D2D1CreateDevice, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Image, D2D1_ANTIALIAS_MODE_ALIASED,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
 };
@@ -97,6 +97,73 @@ const FRAME: Duration = Duration::from_millis(16);
 /// 因为这条命令也可能来自配置文件（手改过的数值不该被直接相信）。
 const MIN_FADE: Duration = Duration::from_millis(100);
 const MAX_FADE: Duration = Duration::from_millis(1500);
+
+/// 换图时的过渡效果。
+///
+/// 只描述"从旧图画到新图"的走法，时长由调用方另外给。放在平台层是因为它直接
+/// 决定 [`ImageView`] 每帧怎么裁剪、怎么平移；配置里持久化的那个
+/// [`crate::wallpaper::Transition`] 是它的名字，映射在 `wallpaper::host` 里做。
+///
+/// 这一版能重新做几何转场，是因为画的地方变了：上一版是"顶层分层窗口 + 整屏
+/// 位图"，只能在整块图上改透明度，滑入滑出必须逐帧把可见区域写成不透明，
+/// 边缘是二值硬边、看起来像 PPT。现在是在壁纸层里用 D2D 自己画，裁剪和平移
+/// 都是绘制参数，边缘天然干净，桌面图标也压在上面不受影响。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// 交叉溶解：旧图淡出、新图淡入。
+    Fade,
+    /// 滑动：新图从右侧推入，旧图被同速挤出左边。
+    Slide,
+    /// 上滑：新图从下方推入，旧图向上退出。
+    Up,
+    /// 中心展开：新图从画面中心一块矩形向四周扩张，旧图留在外面。
+    Reveal,
+    /// 窗帘：旧图从中缝向左右两侧分开，新图一直在底下。
+    Curtain,
+}
+
+/// 一帧画面怎么合成。`progress` 都是**已经缓动过**的 0..=1。
+#[derive(Debug, Clone, Copy)]
+enum Frame {
+    /// 只画当前这张：切图完成、改契合度、给视频换片重画定格帧。
+    Still,
+    /// 交叉溶解。
+    Fade { progress: f32 },
+    /// 滑动 / 上滑，`edge` 是新图从哪一侧进来。
+    Slide { progress: f32, edge: Edge },
+    /// 中心矩形展开。
+    Reveal { progress: f32 },
+    /// 窗帘式向两侧分开。
+    Curtain { progress: f32 },
+}
+
+/// 新图从哪条边推进来。
+#[derive(Debug, Clone, Copy)]
+enum Edge {
+    /// 从右往左（水平滑动）。
+    Right,
+    /// 从下往上（垂直滑动）。
+    Bottom,
+}
+
+impl Frame {
+    /// 把"效果 + 进度"摊成具体的画法。
+    fn of(effect: Effect, progress: f32) -> Self {
+        match effect {
+            Effect::Fade => Self::Fade { progress },
+            Effect::Slide => Self::Slide {
+                progress,
+                edge: Edge::Right,
+            },
+            Effect::Up => Self::Slide {
+                progress,
+                edge: Edge::Bottom,
+            },
+            Effect::Reveal => Self::Reveal { progress },
+            Effect::Curtain => Self::Curtain { progress },
+        }
+    }
+}
 
 /// 静态图片渲染器。
 ///
@@ -182,28 +249,28 @@ impl ImageView {
             _layer: layer,
         };
 
-        view.present(1.0)?;
+        view.present(Frame::Still)?;
         Ok(view)
     }
 
-    /// 切换到 `path`；`fade` 为 `Some` 时在新旧两张之间做交叉溶解。
+    /// 切换到 `path`；`fade` 为 `Some` 时在新旧两张之间演一段过渡。
     ///
     /// 顺序上先解码、再动画面：解码要几十到几百毫秒，这段时间屏幕上还是旧图，
     /// 用户不会看到空窗。解码失败时旧图原样留着，并把错误交出去。
-    pub fn show(&mut self, path: &Path, fade: Option<Duration>) -> Result<()> {
+    pub fn show(&mut self, path: &Path, fade: Option<(Effect, Duration)>) -> Result<()> {
         let next = decode(&self.wic, &self.d2d, path)?;
 
-        // 先把上一张降级成"背景层"，再把新图设成前景，不透明度从 0 起。
+        // 先把上一张降级成"背景层"，再把新图设成前景。
         // 用 `mem::replace` 而不是先 take：中途不存在"没有图"的状态。
         let old = std::mem::replace(&mut self.current, next);
         match fade {
-            Some(duration) => {
+            Some((effect, duration)) => {
                 self.previous = Some(old);
-                self.fade_in(duration)
+                self.animate(effect, duration)
             }
             None => {
                 self.previous = None;
-                self.present(1.0)
+                self.present(Frame::Still)
             }
         }
     }
@@ -214,13 +281,13 @@ impl ImageView {
     /// 再让新内容淡化进来。[`Self::show`] 不能代替它——那个需要一张磁盘上的图，
     /// 而视频帧在 mpv 手里。
     pub fn present_current(&mut self) -> Result<()> {
-        self.present(1.0)
+        self.present(Frame::Still)
     }
 
     /// 改契合度。图片已经在手上，直接重画一帧即可。
     pub fn set_fit(&mut self, fit: WallpaperFit) -> Result<()> {
         self.fit = fit;
-        self.present(1.0)
+        self.present(Frame::Still)
     }
 
     /// 当前使用的契合度。
@@ -228,17 +295,21 @@ impl ImageView {
         self.fit
     }
 
-    /// 不透明度从 0 推到 1。
+    /// 按 `effect` 把进度从 0 推到 1。
     ///
     /// 进度按"开始时刻 + 经过时间"算，不是每帧累加：累加会随 `Present` 的实际
     /// 耗时越滚越偏。缓动用 smoothstep，两端导数为 0，起手和落点都不生硬。
-    fn fade_in(&mut self, duration: Duration) -> Result<()> {
+    ///
+    /// 几何效果（滑动 / 展开 / 窗帘）同样是**每帧全量重画**，不做增量：
+    /// 每帧先 `Clear` 成黑再把两张图按当前进度摆上去，所以中途某一帧慢一点
+    /// 只会掉帧，不会留下一半的残影。
+    fn animate(&mut self, effect: Effect, duration: Duration) -> Result<()> {
         let span = duration.clamp(MIN_FADE, MAX_FADE).as_secs_f32();
         let start = Instant::now();
 
         loop {
             let progress = (start.elapsed().as_secs_f32() / span).clamp(0.0, 1.0);
-            self.present(ease(progress))?;
+            self.present(Frame::of(effect, ease(progress)))?;
             if progress >= 1.0 {
                 break;
             }
@@ -250,27 +321,24 @@ impl ImageView {
             }
         }
 
-        // 淡完就丢掉旧图：留着只会白占一份显存。
+        // 演完就丢掉旧图：留着只会白占一份显存。
         self.previous = None;
 
-        // 丢完必须**再补画一帧**，否则屏幕上停的还是上面循环里的最后那一帧
-        // ——那一帧里旧图正按 1.0 垫在新图底下。
+        // 丢完必须**再补画一帧**，否则屏幕上停的还是循环里最后那一帧，
+        // 而那一帧里旧图还在参与合成（淡化时垫在底下、几何效果时压在上面）。
         //
-        // `Fill` 会把新图居中裁切铺满整屏，旧图被完全盖住，所以看不出问题；
-        // 但 `Fit` / `Center` 下新图是按比例缩放的，**没盖到的留白处是透明的**，
-        // 透下去的就是旧图，表现为"换到下一张了，上一张还留在黑边里"。
+        // `Fill` 会把新图居中裁切铺满整屏，淡化收尾时旧图被完全盖住，所以看不出
+        // 问题；但 `Fit` / `Center` 下新图是按比例缩放的，**没盖到的留白处是透明
+        // 的**，透下去的就是旧图，表现为"换到下一张了，上一张还留在黑边里"。
         // 静态图之后不会再重绘，这个混合状态会一直停在那儿。
         //
         // 补这一帧时 `previous` 已经是 `None`，`Clear` 的黑色才会真正落到留白处，
         // 和 mpv 的加黑边效果一致。
-        self.present(1.0)
+        self.present(Frame::Still)
     }
 
     /// 画一帧并推到屏幕。
-    ///
-    /// `opacity` 只作用于**当前这张**；上一张（如果还在）始终按全不透明画，
-    /// 两层叠加的结果就是标准的交叉溶解。
-    fn present(&self, opacity: f32) -> Result<()> {
+    fn present(&self, frame: Frame) -> Result<()> {
         self._layer.raise();
         let target = self.acquire_target()?;
         let color = D2D1_COLOR_F {
@@ -285,24 +353,9 @@ impl ImageView {
             self.d2d.SetTarget(&target);
             self.d2d.BeginDraw();
             // 黑底是"适应 / 居中"留边的颜色，和 mpv 的黑边一致。
+            // 几何转场期间它也是"还没被任何一张图盖住"的底色。
             self.d2d.Clear(Some(&color));
-            if let Some(previous) = &self.previous {
-                // 落点重合时，旧图保持 1.0 就是**标准线性交叉溶解**：
-                // source-over 算出来正好是 `new*α + old*(1-α)`，两边等权重交替，
-                // 整体亮度不变，所以 `Fill` 下一直是"同时"的。
-                //
-                // 落点不重合（`Fit` / `Center` 下两张尺寸不同、各占各的中间）时，
-                // 新图盖不到的地方旧图会**满强度**留着，直到最后清 `previous`
-                // 才一下消失——观感就是"上一张要等下一张完全展示才肯走"。
-                // 这种情形让旧图跟着 `1-α` 一起淡出，两张才是同时的。
-                let previous_opacity = if self.same_rect(previous) {
-                    1.0
-                } else {
-                    1.0 - opacity
-                };
-                self.draw_one(previous, previous_opacity);
-            }
-            self.draw_one(&self.current, opacity);
+            self.draw_frame(frame);
             // 这个版本里 EndDraw 带两个可选的 tag 出参，不用就传 None。
             self.d2d
                 .EndDraw(None, None)
@@ -316,6 +369,77 @@ impl ImageView {
         unsafe { self.swapchain.Present(1, DXGI_PRESENT(0)) }
             .ok()
             .context("把图片推到屏幕上失败（GPU 设备是否已丢失？）")
+    }
+
+    /// 按当前这一帧的走法把两张图摆上去。
+    ///
+    /// 必须在 `BeginDraw` 之后调用（由 [`Self::present`] 保证）。
+    fn draw_frame(&self, frame: Frame) {
+        let (width, height) = (self.size.0 as f32, self.size.1 as f32);
+
+        // 没有上一张（第一次设壁纸、视频换片后已经清掉）时，任何过渡都无从谈起：
+        // 直接把当前这张画满就是正确结果。
+        let Some(previous) = self.previous.as_ref() else {
+            self.draw_one(&self.current, 1.0);
+            return;
+        };
+
+        match frame {
+            Frame::Still => self.draw_one(&self.current, 1.0),
+            Frame::Fade { progress } => {
+                // 落点重合时，旧图保持 1.0 就是**标准线性交叉溶解**：
+                // source-over 算出来正好是 `new*α + old*(1-α)`，两边等权重交替，
+                // 整体亮度不变，所以 `Fill` 下一直是"同时"的。
+                //
+                // 落点不重合（`Fit` / `Center` 下两张尺寸不同、各占各的中间）时，
+                // 新图盖不到的地方旧图会**满强度**留着，直到最后清 `previous`
+                // 才一下消失——观感就是"上一张要等下一张完全展示才肯走"。
+                // 这种情形让旧图跟着 `1-α` 一起淡出，两张才是同时的。
+                let previous_opacity = if self.same_rect(previous) {
+                    1.0
+                } else {
+                    1.0 - progress
+                };
+                self.draw_one(previous, previous_opacity);
+                self.draw_one(&self.current, progress);
+            }
+            Frame::Slide { progress, edge } => {
+                // 两张图**一起**平移：旧图往退出的方向走，新图紧跟在它后面补位。
+                // 位移量见 [`slide_offsets`]，交界始终落在同一处。
+                let (old_dx, old_dy, new_dx, new_dy) =
+                    slide_offsets(progress, edge, (width, height));
+                self.draw_shifted(previous, old_dx, old_dy, 1.0);
+                self.draw_shifted(&self.current, new_dx, new_dy, 1.0);
+            }
+            Frame::Reveal { progress } => {
+                // 旧图先铺满，再在中心一块逐渐变大的矩形里画新图。
+                // 裁剪是矩形，所以四边是干净的直线，没有"半个像素的毛边"。
+                self.draw_one(previous, 1.0);
+                let half_width = width * 0.5 * progress;
+                let half_height = height * 0.5 * progress;
+                let clip = D2D_RECT_F {
+                    left: width * 0.5 - half_width,
+                    top: height * 0.5 - half_height,
+                    right: width * 0.5 + half_width,
+                    bottom: height * 0.5 + half_height,
+                };
+                self.with_clip(clip, || self.draw_one(&self.current, 1.0));
+            }
+            Frame::Curtain { progress } => {
+                // 新图一直在底下，旧图左半边往左、右半边往右分开，中缝越来越宽。
+                //
+                // 关键：平移的是**已经被裁成半边的**旧图，所以裁剪区必须跟着
+                // 平移收窄。裁剪若是钉死在 `0..half` / `half..width`，画面里那
+                // 半区就永远被旧图填满（`Fill` 下图的边界远在屏幕外，平移个十几
+                // 像素根本露不出底），结果是中缝不开、新图被旧图整块盖住直到最后
+                // 一帧才突然出现。收窄那 `shift` 宽的条带，正是要还给新图的缝。
+                self.draw_one(&self.current, 1.0);
+                let shift = width * 0.5 * progress;
+                let (left_half, right_half) = curtain_clips(progress, (width, height));
+                self.with_clip(left_half, || self.draw_shifted(previous, -shift, 0.0, 1.0));
+                self.with_clip(right_half, || self.draw_shifted(previous, shift, 0.0, 1.0));
+            }
+        }
     }
 
     /// 取当前后备缓冲，并包成这一帧的绘制目标。
@@ -358,12 +482,28 @@ impl ImageView {
         .context("把后备缓冲包成绘制目标失败")
     }
 
-    /// 按契合度把一张位图画到目标矩形上。
-    ///
-    /// 必须在 `BeginDraw` 之后调用（由 [`Self::present`] 保证）。
+    /// 按契合度把一张位图画到它该在的位置上。
     fn draw_one(&self, bitmap: &ID2D1Bitmap1, opacity: f32) {
         let dest = self.draw_rect(bitmap);
-        // SAFETY: 目标矩形是栈变量，只在本次调用期间被读取。
+        self.draw_bitmap(bitmap, dest, opacity);
+    }
+
+    /// 同上，但整体平移 `(dx, dy)` 像素（滑动 / 窗帘用）。
+    ///
+    /// 平移到画面外的部分由 D2D 自己裁掉——目标位图就是整块后备缓冲，
+    /// 绘制天然被限制在它的范围内，不需要我们再算一次可见区域。
+    fn draw_shifted(&self, bitmap: &ID2D1Bitmap1, dx: f32, dy: f32, opacity: f32) {
+        let mut dest = self.draw_rect(bitmap);
+        dest.left += dx;
+        dest.right += dx;
+        dest.top += dy;
+        dest.bottom += dy;
+        self.draw_bitmap(bitmap, dest, opacity);
+    }
+
+    /// 真正落到 D2D 的那一步。
+    fn draw_bitmap(&self, bitmap: &ID2D1Bitmap1, dest: D2D_RECT_F, opacity: f32) {
+        // SAFETY: 位图由本结构持有且属于同一个设备；目标矩形是栈变量。
         unsafe {
             self.d2d.DrawBitmap(
                 bitmap,
@@ -374,6 +514,24 @@ impl ImageView {
                 // 透视变换：设备上下文的 DrawBitmap 多这个参数，我们用不到。
                 None,
             );
+        }
+    }
+
+    /// 在 `rect` 范围内执行 `body`。
+    ///
+    /// `PushAxisAlignedClip` 用的是**设备空间**坐标（我们没设变换、DPi 也按 96
+    /// 对齐，所以就是物理像素），裁剪边缘是硬的——这正是几何转场想要的：
+    /// 直线边界看起来是"画面被推着走"，而不是"半透明糊了一片"。
+    fn with_clip(&self, rect: D2D_RECT_F, body: impl FnOnce()) {
+        // SAFETY: 裁剪区是栈变量；Push/Pop 严格配对。
+        // 注意 `ID2D1DeviceContext` 这两个方法返回 `()` 而不是 `Result`——
+        // 它们是纯状态压栈，不会因为参数错而失败，设备丢了也是在后面的
+        // `EndDraw` 里统一报出来。
+        unsafe {
+            self.d2d
+                .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED);
+            body();
+            self.d2d.PopAxisAlignedClip();
         }
     }
 
@@ -413,6 +571,55 @@ impl ImageView {
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// 滑动 / 上滑时两张图各自的位移（像素）。
+///
+/// 一整屏宽度算一趟：旧图走出 `progress` 趟，新图还差 `1 - progress` 趟。
+/// 两个位移加起来正好一整屏，所以两张图的交界恒在 `progress * 屏宽` 处——
+/// 既不露黑缝，也不会叠在一起。
+///
+/// 返回 `(旧图 dx, 旧图 dy, 新图 dx, 新图 dy)`。`Fit` / `Center` 下两张图
+/// 各自宽度不同，交界两侧仍可能露出底色（这是"两张图尺寸不一样"的固有结果，
+/// 和位移公式无关）。
+fn slide_offsets(progress: f32, edge: Edge, size: (f32, f32)) -> (f32, f32, f32, f32) {
+    let p = progress.clamp(0.0, 1.0);
+    let (travel_x, travel_y) = match edge {
+        Edge::Right => (size.0, 0.0),
+        Edge::Bottom => (0.0, size.1),
+    };
+    (
+        -travel_x * p,
+        -travel_y * p,
+        travel_x * (1.0 - p),
+        travel_y * (1.0 - p),
+    )
+}
+
+/// 窗帘效果的两半可见区（屏幕像素）。
+///
+/// 旧图的左右两半各自向外平移 `progress * 半个屏宽`，所以可见区也要同步
+/// 收窄同样的宽度——中间空出来的 `2 * progress * 半屏` 就是露出新图的中缝。
+/// 返回 `(左半区, 右半区)`，两者拼起来正好是中缝之外的部分。
+fn curtain_clips(progress: f32, size: (f32, f32)) -> (D2D_RECT_F, D2D_RECT_F) {
+    let p = progress.clamp(0.0, 1.0);
+    let (width, height) = size;
+    let half = width * 0.5;
+    let shift = half * p;
+    (
+        D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: half - shift,
+            bottom: height,
+        },
+        D2D_RECT_F {
+            left: half + shift,
+            top: 0.0,
+            right: width,
+            bottom: height,
+        },
+    )
 }
 
 /// 一张图铺到窗口上的目标矩形（DIP，96dpi 下等于像素）。
@@ -868,5 +1075,91 @@ mod tests {
             previous = value;
         }
         assert!(ease(0.25) < 0.25, "起手要慢");
+    }
+
+    #[test]
+    fn 滑动时新旧两张同步位移且交界不露缝() {
+        let size = (1000.0, 700.0);
+        for step in 0..=100 {
+            let progress = step as f32 / 100.0;
+            let (old_dx, old_dy, new_dx, new_dy) = slide_offsets(progress, Edge::Right, size);
+
+            // 旧图整体向左（不移出画面外就是没动），新图在右侧待命。
+            assert!(old_dx <= 0.0 && new_dx >= 0.0, "在 {progress} 处方向反了");
+            assert_eq!(old_dy, 0.0, "水平滑动不该有纵向位移");
+            assert_eq!(new_dy, 0.0);
+
+            // 旧图右边界 = 屏宽 + 位移；新图左边界 = 新图位移。两者必须重合。
+            assert!(
+                (size.0 + old_dx - new_dx).abs() < 0.01,
+                "在 {progress} 处露缝或重叠：旧图右边界 {}，新图左边界 {}",
+                size.0 + old_dx,
+                new_dx
+            );
+        }
+
+        // 起点：旧图原位、新图整张在右侧屏外。终点反过来。
+        let start = slide_offsets(0.0, Edge::Right, size);
+        assert_eq!((start.0, start.2), (0.0, 1000.0));
+        let end = slide_offsets(1.0, Edge::Right, size);
+        assert_eq!((end.0, end.2), (-1000.0, 0.0));
+    }
+
+    #[test]
+    fn 上滑时两张沿纵向同步位移() {
+        let size = (1000.0, 700.0);
+        for step in 0..=100 {
+            let progress = step as f32 / 100.0;
+            let (old_dx, old_dy, new_dx, new_dy) = slide_offsets(progress, Edge::Bottom, size);
+
+            assert_eq!((old_dx, new_dx), (0.0, 0.0), "垂直滑动不该有横向位移");
+            assert!(old_dy <= 0.0 && new_dy >= 0.0, "在 {progress} 处方向反了");
+            assert!(
+                (size.1 + old_dy - new_dy).abs() < 0.01,
+                "在 {progress} 处露缝或重叠"
+            );
+        }
+    }
+
+    #[test]
+    fn 滑动位移越界进度会被夹住() {
+        let size = (1000.0, 700.0);
+        assert_eq!(
+            slide_offsets(-0.5, Edge::Right, size),
+            slide_offsets(0.0, Edge::Right, size)
+        );
+        assert_eq!(
+            slide_offsets(1.5, Edge::Right, size),
+            slide_offsets(1.0, Edge::Right, size)
+        );
+    }
+
+    #[test]
+    fn 窗帘中缝随进度张开且两半拼满剩余区域() {
+        let size = (1000.0, 700.0);
+        for step in 0..=100 {
+            let progress = step as f32 / 100.0;
+            let (left, right) = curtain_clips(progress, size);
+            let seam = right.left - left.right;
+            assert!(
+                (seam - size.0 * progress).abs() < 0.01,
+                "在 {progress} 处中缝宽度应为 {}，实际 {seam}",
+                size.0 * progress
+            );
+            // 中缝以外必须被旧图铺满，不能留第二道缝。
+            assert_eq!(left.left, 0.0);
+            assert_eq!(right.right, size.0);
+            assert_eq!((left.top, left.bottom), (0.0, 700.0));
+            assert_eq!((right.top, right.bottom), (0.0, 700.0));
+        }
+    }
+
+    #[test]
+    fn 窗帘起手铺满收尾全空() {
+        let size = (1000.0, 700.0);
+        let (left, right) = curtain_clips(0.0, size);
+        assert_eq!((left.right, right.left), (500.0, 500.0), "起手没有中缝");
+        let (left, right) = curtain_clips(1.0, size);
+        assert_eq!((left.right, right.left), (0.0, 1000.0), "收尾旧图全退场");
     }
 }

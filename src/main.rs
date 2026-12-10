@@ -24,7 +24,7 @@ use test_wallpaper::platform::windows::window::{
 use test_wallpaper::platform::windows::{desktop, desktop_wallpaper, dpi, single_instance};
 use test_wallpaper::ui;
 use test_wallpaper::wallpaper::model::{classify, display_name, WallpaperFit, WallpaperKind};
-use test_wallpaper::wallpaper::{Service, WallpaperHost};
+use test_wallpaper::wallpaper::{Fade, Service, Transition, WallpaperHost};
 
 /// `host` 子命令默认的存活时长。
 ///
@@ -55,6 +55,28 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("host") => run_host_command(&args[1..]),
+        Some("/s") | Some("/S") | Some("scr") => {
+            // 屏保。系统调用 `.scr` 时固定传 `/s`；`scr` 是同一个入口的手工通道，
+            // 可以不改名、直接在 debug 构建里试。
+            //
+            // 可选参数是调试用的时长上限（秒），真实运行不传 = 一直放到有输入。
+            let limit = args
+                .get(1)
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .map(Duration::from_secs);
+            test_wallpaper::wallpaper::screensaver::run(
+                test_wallpaper::platform::windows::screensaver::DEFAULT_TOLERANCE,
+                limit,
+            )
+        }
+        Some("/p") | Some("/P") | Some("/c") | Some("/C") => {
+            // `/p <hwnd>` 是控制面板里的预览，`/c`/无参数是设置对话框。
+            // 第一版都不做：预览要能嵌进别人的子窗口，设置对话框直接复用现有
+            // 界面即可。现在安静退出，比弹出半个界面让人不知所措好。
+            log::info!("屏保参数 {} 尚未实现，直接退出", args[0]);
+            Ok(())
+        }
         Some("repair-desktop") => {
             // 修复被 0x052C 催生的空壁纸层搞白的桌面。
             desktop::ensure_utf8_console();
@@ -122,6 +144,7 @@ fn main() -> Result<()> {
                     mount: None,
                     content: None,
                     close_on_click: false,
+                    topmost: false,
                 })?;
             window.mount_to_desktop(MountOptions::default())?;
 
@@ -143,7 +166,10 @@ fn main() -> Result<()> {
             if let Some(second) = second {
                 view.show(
                     std::path::Path::new(second),
-                    Some(Duration::from_millis(fade)),
+                    Some((
+                        test_wallpaper::platform::windows::image_view::Effect::Fade,
+                        Duration::from_millis(fade),
+                    )),
                 )?;
                 println!("已溶解到第二张（{fade}ms），保持 {hold}ms，可以抓屏了");
             }
@@ -177,6 +203,13 @@ fn main() -> Result<()> {
                 .get(4)
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(2500);
+            let effect = parse_transition(args.get(5))?;
+            // 可选 `--windowed`：改用普通窗口、不挂桌面。
+            //
+            // 验证几何转场必须用这条通道：挂到桌面层后，壁纸被前台窗口整块盖住，
+            // 全屏截图里只剩前台窗口，什么都抓不到；普通窗口会浮到最前面，
+            // 抓屏才看得到画面。
+            let windowed = args.iter().any(|value| value == "--windowed");
 
             let first_path = std::path::PathBuf::from(first);
             let content = match classify(&first_path) {
@@ -191,28 +224,46 @@ fn main() -> Result<()> {
 
             let mut host = WallpaperHost::start(
                 WindowConfig {
-                    mode: WindowMode::Fullscreen,
+                    mode: if windowed {
+                        WindowMode::Windowed
+                    } else {
+                        WindowMode::Fullscreen
+                    },
                     auto_close: None,
-                    mount: Some(MountOptions::default()),
+                    mount: if windowed {
+                        None
+                    } else {
+                        Some(MountOptions::default())
+                    },
                     content: Some(content),
                     close_on_click: false,
+                    topmost: false,
                 },
                 WallpaperFit::Fill,
             )?;
 
-            println!("素材A 已在显示，2 秒后切到素材B（溶解 {fade}ms）");
+            println!(
+                "素材A 已在显示，2 秒后切到素材B（{} {fade}ms）",
+                effect.label()
+            );
             std::thread::sleep(Duration::from_secs(2));
 
             host.send_command(test_wallpaper::wallpaper::PlayerCommand::Load {
                 path: std::path::PathBuf::from(second),
-                fade: Some(Duration::from_millis(fade)),
+                fade: Some(Fade {
+                    effect,
+                    duration: Duration::from_millis(fade),
+                }),
             })?;
 
             // `send_command` 只是把命令丢给宿主线程就返回，而溶解（截帧 + 等新
             // 文件就绪 + 淡完那段）是在宿主线程里**阻塞**进行的。这里按"保持 +
             // 溶解 + 余量"来等，否则会在溶解刚结束、画面刚稳定时就把窗口关掉，
             // 抓屏只会抓到桌面壁纸，看起来像"切完就没了"。
-            println!("已切到素材B（溶解 {fade}ms + 保持 {hold}ms），可以抓屏了");
+            println!(
+                "已切到素材B（{} {fade}ms + 保持 {hold}ms），可以抓屏了",
+                effect.label()
+            );
             std::thread::sleep(Duration::from_millis(hold + fade + 2500));
 
             host.close()?;
@@ -622,6 +673,8 @@ fn run_host_command(args: &[String]) -> Result<()> {
         // `host` 子命令是手工验证通道：让窗口点一下就退出，
         // 用户不会被一个盖住桌面的窗口困住。
         close_on_click: true,
+        // 验证窗口不抢 Z 序：它只需要盖住桌面，不需要盖住任务栏。
+        topmost: false,
     };
 
     let started = std::time::Instant::now();
@@ -855,12 +908,34 @@ fn print_help() {
     print!("{}", help_text());
 }
 
+/// 按界面上的中文名取过渡效果。
+///
+/// 用中文名而不是配置里的 key，是因为这条命令是给人敲的：`fade` / `curtain`
+/// 还得回去查一遍，界面上的字直接照抄就行。
+fn parse_transition(raw: Option<&String>) -> anyhow::Result<Transition> {
+    let Some(raw) = raw else {
+        return Ok(Transition::Fade);
+    };
+    Transition::ALL
+        .into_iter()
+        .find(|effect| effect.label() == raw.as_str())
+        .with_context(|| {
+            let names: Vec<&str> = Transition::ALL
+                .iter()
+                .map(|effect| effect.label())
+                .collect();
+            format!("不认识的过渡效果 `{raw}`，可选：{}", names.join(" / "))
+        })
+}
+
 fn help_text() -> String {
     "\
 动态视频壁纸
 
 用法:
     test-wallpaper                启动管理界面
+    test-wallpaper scr            进入屏保（全屏置顶播材质，任意输入退出）
+    test-wallpaper scr 20         同上，20 秒后自动退出（调试用）
     test-wallpaper host           创建宿主窗口做验证（全屏，12 秒后自动关闭）
     test-wallpaper host --mount   同上，并挂载到桌面图标之后（步骤 2，会改动桌面层级）
     test-wallpaper host --windowed  同上，但用普通窗口（调试通道，不挂载）
@@ -877,9 +952,17 @@ fn help_text() -> String {
     test-wallpaper desk           诊断：打印桌面层采样点的像素与窗口
     test-wallpaper image-demo <图片A> [图片B] [溶解毫秒] [保持毫秒]
                                   诊断：在真实桌面层跑一次图片显示 + 交叉溶解
-    test-wallpaper fade-demo <素材A> <素材B> [溶解毫秒] [保持毫秒]
+    test-wallpaper fade-demo <素材A> <素材B> [毫秒] [保持] [效果] [--windowed]
                                   诊断：真实宿主路径换片（图片/视频任意方向，可抓屏）
+                                  效果：淡化 / 滑动 / 上滑 / 中心展开 / 窗帘（默认淡化）
+                                  --windowed：普通窗口、不挂桌面，抓屏不会被前台窗口挡住
     test-wallpaper --help         显示本帮助
+
+屏保:
+    把 exe 复制一份改名成 test-wallpaper.scr，就能在
+    设置 → 个性化 → 锁屏界面 → 屏幕保护程序 里选到它。系统调用时传 /s。
+    /p（控制面板预览）和 /c（设置对话框）还没做，会直接退出。
+    素材和过渡跟随壁纸配置：轮播清单非空就按清单轮，否则放当前壁纸。
 "
     .to_string()
 }
